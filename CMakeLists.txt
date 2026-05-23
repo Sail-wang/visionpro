@@ -9,6 +9,10 @@ set(zenohc_ROOT "D:/3rd-lib/zenoh-c")
 list(APPEND CMAKE_PREFIX_PATH "${zenohc_ROOT}")
 find_package(zenohc REQUIRED)
 
+set(zenohcxx_ROOT "D:/3rd-lib/zenoh-cpp")
+list(APPEND CMAKE_PREFIX_PATH "${zenohcxx_ROOT}")
+find_package(zenohcxx REQUIRED)
+
 find_package(fastcdr CONFIG REQUIRED)
 
 add_subdirectory(msg)
