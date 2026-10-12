@@ -69,6 +69,7 @@ int main()
 {
     z_owned_config_t cfg;
     z_config_default(&cfg);
+    //zc_config_insert_json5(z_config_loan_mut(&cfg), Z_CONFIG_CONNECT_KEY, R"(["tcp/127.0.0.1:7447"])");
 
     z_owned_session_t session;
     if (z_open(&session, z_move(cfg), NULL) != Z_OK)
@@ -81,7 +82,7 @@ int main()
     z_closure_sample(&closure, on_sample, NULL, NULL);
 
     z_view_keyexpr_t ke;
-    z_view_keyexpr_from_str(&ke, "camera/image/raw");
+    z_view_keyexpr_from_str(&ke, "cameras/left/image/raw");
 
     z_owned_subscriber_t sub;
     if (z_declare_subscriber(z_loan(session), &sub, z_loan(ke), z_move(closure), NULL) != Z_OK)
@@ -91,15 +92,15 @@ int main()
         return 1;
     }
 
-    printf("Subscribing to 'camera/image/raw'. Press ESC to quit.\n");
-    cv::namedWindow("camera/image/raw", cv::WINDOW_AUTOSIZE);
+    printf("Subscribing to 'cameras/left/image/raw'. Press ESC to quit.\n");
+    cv::namedWindow("cameras/left/image/raw", cv::WINDOW_AUTOSIZE);
 
     while (true)
     {
         {
             std::lock_guard<std::mutex> lk(g_mtx);
             if (!g_frame.empty())
-                cv::imshow("camera/image/raw", g_frame);
+                cv::imshow("cameras/left/image/raw", g_frame);
         }
         if (cv::waitKey(30) == 27)
             break;

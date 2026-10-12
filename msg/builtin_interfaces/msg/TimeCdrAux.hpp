@@ -24,7 +24,7 @@
 
 #include "Time.hpp"
 
-constexpr uint32_t builtin_interfaces_msg_Time_max_cdr_typesize {12UL};
+constexpr uint32_t builtin_interfaces_msg_Time_max_cdr_typesize {8UL};
 constexpr uint32_t builtin_interfaces_msg_Time_max_key_cdr_typesize {0UL};
 
 

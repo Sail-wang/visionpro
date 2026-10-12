@@ -24,7 +24,7 @@
 
 #include "Header.hpp"
 
-constexpr uint32_t std_msgs_msg_Header_max_cdr_typesize {276UL};
+constexpr uint32_t std_msgs_msg_Header_max_cdr_typesize {268UL};
 constexpr uint32_t std_msgs_msg_Header_max_key_cdr_typesize {0UL};
 
 

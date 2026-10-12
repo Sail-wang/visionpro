@@ -24,7 +24,7 @@
 
 #include "Image.hpp"
 
-constexpr uint32_t sensor_msgs_msg_Image_max_cdr_typesize {560UL};
+constexpr uint32_t sensor_msgs_msg_Image_max_cdr_typesize {548UL};
 constexpr uint32_t sensor_msgs_msg_Image_max_key_cdr_typesize {0UL};
 
 

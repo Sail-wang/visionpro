@@ -1,6 +1,7 @@
 {
   "builtin-baseline": "a0df28c67403290f611347d837ee849fe98e5ad1",
   "dependencies": [
-    "fastcdr"
+    "fastcdr",
+    "yaml-cpp"
   ]
 }
