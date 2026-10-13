@@ -1,113 +1,167 @@
-﻿#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+/**
+ * 图像查看器：订阅相机发布的话题并用 OpenCV 显示
+ *
+ * 全部资源（Session / Subscriber / 显示缓存）都用 RAII 类型持有，
+ * 中途退出或异常都不会遗漏清理；订阅到的 payload 直接借用，不做额外中转。
+ */
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
-#include <iostream>
-#include "zenoh.h"
-#include "sensor_msgs/msg/Image.hpp"
-#include "photonvision_msg_utils.h"
+
+#include "zenoh.hxx"
+using namespace zenoh;
+
 #include <opencv2/opencv.hpp>
 
-static cv::Mat g_frame;
-static std::mutex g_mtx;
+#include "sensor_msgs/msg/Image.hpp"
+#include "photonvision_msg_utils.h"
 
-static void on_sample(z_loaned_sample_t *sample, void * /*arg*/)
+namespace
 {
-    z_bytes_reader_t reader = z_bytes_get_reader(z_sample_payload(sample));
-    size_t total = z_bytes_reader_remaining(&reader);
+    // 默认订阅的话题；可用命令行参数覆盖（例如 cameras/**/image/raw）
+    constexpr const char *kDefaultKeyExpr = "cameras/left/image/raw";
 
-    if(total == 0) return;
+    // 显示缓存：订阅线程写入、UI 线程读取，用互斥量 + 拷贝替代全局变量
+    class FrameBuffer
+    {
+    public:
+        void set(cv::Mat frame)
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            frame_ = std::move(frame);
+        }
 
-    std::vector<uint8_t> payload_data(total);
-    z_bytes_reader_read(&reader, payload_data.data(), total);
+        // 取一份最新帧（没有新帧时返回空 Mat）
+        cv::Mat latest() const
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            return frame_.clone();
+        }
 
-    try {
-        sensor_msgs::msg::Image msg = photonvision::deserialize_msg<sensor_msgs::msg::Image>(payload_data);
+    private:
+        mutable std::mutex mtx_;
+        cv::Mat frame_;
+    };
 
-        if (msg.height() == 0 || msg.width() == 0)
-            return;
+    // sensor_msgs/Image -> 可显示的 BGR Mat；不支持的编码返回空 Mat
+    cv::Mat ToDisplayImage(const sensor_msgs::msg::Image &msg)
+    {
+        if (msg.height() == 0 || msg.width() == 0 || msg.data().empty())
+            return {};
 
-        int cv_type;
-        bool need_rgb2bgr = false;
-        
-        if (msg.encoding() == "mono8") { cv_type = CV_8UC1; }
-        else if (msg.encoding() == "bgr8") { cv_type = CV_8UC3; }
-        else if (msg.encoding() == "rgb8") {
+        const std::string &encoding = msg.encoding();
+        const int height = static_cast<int>(msg.height());
+        const int width = static_cast<int>(msg.width());
+
+        int cv_type = 0;
+        if (encoding == "mono8" || encoding.rfind("bayer_", 0) == 0)
+            cv_type = CV_8UC1;
+        else if (encoding == "bgr8" || encoding == "rgb8")
             cv_type = CV_8UC3;
-            need_rgb2bgr = true;
-        }
-        else if (msg.encoding().substr(0, 6) == "bayer_") { cv_type = CV_8UC1; }
-        else {
-            return;
-        }
+        else
+            return {};
 
-        cv::Mat raw(static_cast<int>(msg.height()), static_cast<int>(msg.width()), cv_type, msg.data().data());
+        const cv::Mat raw(height, width, cv_type, const_cast<uint8_t *>(msg.data().data()));
+
         cv::Mat display;
-
-        if (need_rgb2bgr)
+        if (encoding == "bgr8")
+            display = raw.clone();
+        else if (encoding == "rgb8")
             cv::cvtColor(raw, display, cv::COLOR_RGB2BGR);
-        else if (msg.encoding() == "bayer_rggb8")
+        else if (encoding == "bayer_rggb8")
             cv::cvtColor(raw, display, cv::COLOR_BayerRG2BGR);
-        else if (msg.encoding() == "bayer_bggr8")
+        else if (encoding == "bayer_bggr8")
             cv::cvtColor(raw, display, cv::COLOR_BayerBG2BGR);
-        else if (msg.encoding() == "bayer_grbg8")
+        else if (encoding == "bayer_grbg8")
             cv::cvtColor(raw, display, cv::COLOR_BayerGR2BGR);
-        else if (msg.encoding() == "bayer_gbrg8")
+        else if (encoding == "bayer_gbrg8")
             cv::cvtColor(raw, display, cv::COLOR_BayerGB2BGR);
         else
             display = raw.clone();
 
-        std::lock_guard<std::mutex> lk(g_mtx);
-        g_frame = std::move(display);
-    } catch(const std::exception& e) {
-        std::cerr << "Failed to deserialize: " << e.what() << std::endl;
-    }
-}
-
-int main()
-{
-    z_owned_config_t cfg;
-    z_config_default(&cfg);
-    //zc_config_insert_json5(z_config_loan_mut(&cfg), Z_CONFIG_CONNECT_KEY, R"(["tcp/127.0.0.1:7447"])");
-
-    z_owned_session_t session;
-    if (z_open(&session, z_move(cfg), NULL) != Z_OK)
-    {
-        printf("Zenoh open session fail!\n");
-        return 1;
+        return display;
     }
 
-    z_owned_closure_sample_t closure;
-    z_closure_sample(&closure, on_sample, NULL, NULL);
-
-    z_view_keyexpr_t ke;
-    z_view_keyexpr_from_str(&ke, "cameras/left/image/raw");
-
-    z_owned_subscriber_t sub;
-    if (z_declare_subscriber(z_loan(session), &sub, z_loan(ke), z_move(closure), NULL) != Z_OK)
+    void OnSample(Sample &sample, FrameBuffer &buffer, std::atomic<uint64_t> &received)
     {
-        printf("Zenoh declare subscriber fail!\n");
-        z_drop(z_move(session));
-        return 1;
-    }
+        // 发布者停机时会发出 DELETE 通告（无 payload），以及同一 key 上的 CameraInfo
+        if (sample.get_kind() == Z_SAMPLE_KIND_DELETE)
+            return;
 
-    printf("Subscribing to 'cameras/left/image/raw'. Press ESC to quit.\n");
-    cv::namedWindow("cameras/left/image/raw", cv::WINDOW_AUTOSIZE);
-
-    while (true)
-    {
+        try
         {
-            std::lock_guard<std::mutex> lk(g_mtx);
-            if (!g_frame.empty())
-                cv::imshow("cameras/left/image/raw", g_frame);
+            const std::vector<uint8_t> payload = sample.get_payload().as_vector();
+            if (payload.size() < 4096)
+                return; // CameraInfo 等同 key 的小消息
+
+            cv::Mat display = ToDisplayImage(photonvision::deserialize_msg<sensor_msgs::msg::Image>(payload));
+            if (!display.empty())
+            {
+                buffer.set(std::move(display));
+                ++received;
+            }
         }
-        if (cv::waitKey(30) == 27)
-            break;
+        catch (const std::exception &e)
+        {
+            printf("Failed to handle sample: %s\n", e.what());
+        }
+    }
+} // namespace
+
+int main(int argc, char **argv)
+{
+    // 用法: photonvision_viewer [<key expr>] [--seconds N]
+    //   key expr 默认 cameras/left/image/raw，可用通配符如 cameras/**/image/raw
+    //   --seconds N 表示 N 秒后自动退出（无界面/冒烟测试用），不指定则等到按 ESC
+    std::string key_expr = kDefaultKeyExpr;
+    double run_seconds = 0;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string arg = argv[i];
+        if (arg == "--seconds" && i + 1 < argc)
+            run_seconds = std::atof(argv[++i]);
+        else
+            key_expr = arg;
+    }
+
+    auto config = Config::create_default();
+    // config.insert_json5("connect/endpoints", R"(["tcp/127.0.0.1:7447"])");
+
+    Session session = Session::open(std::move(config));
+
+    FrameBuffer buffer;
+    std::atomic<uint64_t> received{0};
+    const KeyExpr key(key_expr);
+    auto on_sample = [&buffer, &received](Sample &sample) { OnSample(sample, buffer, received); };
+    auto on_drop = []() {};
+    auto subscriber = session.declare_subscriber(key, std::move(on_sample), std::move(on_drop));
+
+    const std::string title(key.as_string_view());
+    printf("Subscribing to '%s'. Press ESC to quit.\n", title.c_str());
+    cv::namedWindow(title, cv::WINDOW_AUTOSIZE);
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(static_cast<int64_t>(run_seconds * 1000));
+    bool running = true;
+    while (running)
+    {
+        const cv::Mat frame = buffer.latest();
+        if (!frame.empty())
+            cv::imshow(title, frame);
+
+        running = cv::waitKey(30) != 27;
+        if (run_seconds > 0 && std::chrono::steady_clock::now() >= deadline)
+            running = false;
     }
 
     cv::destroyAllWindows();
-    z_undeclare_subscriber(z_move(sub));
-    z_drop(z_move(session));
-    return 0;
+    printf("received %llu frame(s)\n", (unsigned long long)received.load());
+    return 0; // subscriber / session 析构时自动撤销
 }

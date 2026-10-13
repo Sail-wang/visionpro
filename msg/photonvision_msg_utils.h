@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include <vector>
 #include <cstdint>
+#include <cstring>
 
 // 包含 FastCDR 的必要头文件以实现模板
 #include <fastcdr/Cdr.h>
@@ -36,6 +37,23 @@ std::vector<uint8_t> serialize_msg(const MsgType& msg) {
     scdr.serialize_encapsulation();
     eprosima::fastcdr::serialize(scdr, msg);
 
+    return buffer;
+}
+
+/**
+ * 序列化前缀：序列化 msg 的所有成员，但把最后一个成员（字节序列，如 sensor_msgs::Image::data）
+ * 的长度字段改写为 data_len，其内容由调用者紧接在前缀之后提供。
+ *
+ * 用途：整帧图像数据无需拷贝——前缀（几十字节）+ 图像内存分片直接拼装成一条 Zenoh payload。
+ * 前提：msg 的最后一个成员是空的字节序列；空序列在 CDR 流中只占 4 字节长度字段，且位于 buf 末尾。
+ * 返回的前缀字节 + 紧随其后的 data_len 字节 == serialize_msg(填好 data 的同一消息)，
+ * 该等价关系由 test/cdr_prefix.cpp 逐字节校验。
+ */
+template<typename MsgType>
+std::vector<uint8_t> serialize_msg_prefix(const MsgType& msg, uint32_t data_len) {
+    std::vector<uint8_t> buffer = serialize_msg(msg);
+    // CDR 使用机器字节序（x86/x64 为小端）
+    std::memcpy(buffer.data() + buffer.size() - sizeof(data_len), &data_len, sizeof(data_len));
     return buffer;
 }
 
