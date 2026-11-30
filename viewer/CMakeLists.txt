@@ -10,10 +10,10 @@ add_executable(photonvision_viewer main.cpp)
 target_include_directories(photonvision_viewer PRIVATE "${CMAKE_SOURCE_DIR}")
 
 target_compile_options(photonvision_viewer PRIVATE /utf-8)
-target_compile_definitions(photonvision_viewer PRIVATE ZENOHC_DYN_LIB)
+target_compile_definitions(photonvision_viewer PRIVATE ZENOHC_DYN_LIB ZENOHCXX_ZENOHC)
 
 target_link_libraries(photonvision_viewer PRIVATE
-    zenohc::lib
+    zenohcxx::zenohc
     ${OpenCV_LIBS}
     photonvision_msg
 )
