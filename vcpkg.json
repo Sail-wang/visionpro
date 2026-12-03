@@ -2,6 +2,15 @@
   "builtin-baseline": "a0df28c67403290f611347d837ee849fe98e5ad1",
   "dependencies": [
     "fastcdr",
-    "yaml-cpp"
+    "yaml-cpp",
+    {
+      "name": "ffmpeg",
+      "features": [
+        "gpl",
+        "x264",
+        "openssl",
+        "qsv"
+      ]
+    }
   ]
 }

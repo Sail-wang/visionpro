@@ -4,24 +4,18 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <malloc.h>
 #include <thread>
 #include <vector>
 
-// #define NDEBUG
-// zenoh 完整头文件只在此 .cpp 中包含，不会传染给其他编译单元
-#include <zenoh.hxx>
-
-#include "sensor_msgs/msg/Image.hpp"
-#include "sensor_msgs/msg/CameraInfo.hpp"
-#include "photonvision_msg_utils.h"
-
-using namespace zenoh;
+#include "frame_sink.h"
+#include "protocol.h"
 
 namespace hikcamare
 {
     namespace
     {
-        // 关设备前等待 Zenoh 归还在途图像缓存的最长时间
+        // 关设备前等待在途帧归还的最长时间
         constexpr int kFrameDrainTimeoutMs = 2000;
         // 停止取流后等待「正在执行的回调」退出的最长时间
         constexpr int kCallbackExitTimeoutMs = 2000;
@@ -35,28 +29,170 @@ namespace hikcamare
             return std::string(reinterpret_cast<const char *>(field), len);
         }
 
-        const char *PixelTypeToEncoding(MvGvspPixelType pixel_type)
+        pv::PixelEncoding PixelTypeToEncoding(MvGvspPixelType pixel_type)
         {
             switch (pixel_type)
             {
             case PixelType_Gvsp_Mono8:
-                return "mono8";
+                return pv::PixelEncoding::Mono8;
             case PixelType_Gvsp_RGB8_Packed:
-                return "rgb8";
+                return pv::PixelEncoding::Rgb8;
             case PixelType_Gvsp_BGR8_Packed:
-                return "bgr8";
+                return pv::PixelEncoding::Bgr8;
             case PixelType_Gvsp_BayerRG8:
-                return "bayer_rggb8";
+                return pv::PixelEncoding::BayerRggb8;
             case PixelType_Gvsp_BayerBG8:
-                return "bayer_bggr8";
+                return pv::PixelEncoding::BayerBggr8;
             case PixelType_Gvsp_BayerGR8:
-                return "bayer_grbg8";
+                return pv::PixelEncoding::BayerGrbg8;
             case PixelType_Gvsp_BayerGB8:
-                return "bayer_gbrg8";
+                return pv::PixelEncoding::BayerGbrg8;
             default:
-                return "unknown";
+                return pv::PixelEncoding::Unknown;
             }
         }
+
+        uint64_t HostNowNs()
+        {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+        }
+
+        // ============================================================
+        // 像素缓存池：页对齐分配，析构自动释放；不依赖 MVS 的任何分配接口
+        // ============================================================
+        struct AlignedDeleter
+        {
+            void operator()(uint8_t *ptr) const noexcept { _aligned_free(ptr); }
+        };
+        using AlignedBlock = std::unique_ptr<uint8_t, AlignedDeleter>;
+
+        class PixelPool
+        {
+        public:
+            static std::shared_ptr<PixelPool> create(unsigned int count, size_t bytes)
+            {
+                if (count == 0 || bytes == 0)
+                    return nullptr;
+
+                auto pool = std::shared_ptr<PixelPool>(new PixelPool());
+                pool->bytes_ = bytes;
+                pool->blocks_.reserve(count);
+                for (unsigned int i = 0; i < count; ++i)
+                {
+                    auto block = AlignedBlock(static_cast<uint8_t *>(_aligned_malloc(bytes, kPageAlign)));
+                    if (!block)
+                        return nullptr; // 已分配的部分随 shared_ptr 析构自动释放
+                    std::memset(block.get(), 0, bytes);
+                    pool->blocks_.push_back(std::move(block));
+                }
+                return pool;
+            }
+
+            uint8_t *at(unsigned int index) const { return blocks_[index].get(); }
+            unsigned int count() const { return static_cast<unsigned int>(blocks_.size()); }
+            size_t bytes() const { return bytes_; }
+
+        private:
+            static constexpr size_t kPageAlign = 4096;
+
+            PixelPool() = default;
+
+            std::vector<AlignedBlock> blocks_;
+            size_t bytes_ = 0;
+        };
+
+        // ============================================================
+        // 把缓存池注册给驱动（驱动直接往里写 = 零拷贝），析构自动注销
+        // ============================================================
+        class RegisteredBuffers
+        {
+        public:
+            static std::unique_ptr<RegisteredBuffers> create(const std::shared_ptr<DeviceSession> &device,
+                                                             std::shared_ptr<PixelPool> pool)
+            {
+                if (!device || !device->isOpen() || !pool)
+                    return nullptr;
+
+                auto registration =
+                    std::unique_ptr<RegisteredBuffers>(new RegisteredBuffers(device, std::move(pool)));
+
+                void *const handle = device->nativeHandle();
+                for (unsigned int i = 0; i < registration->pool_->count(); ++i)
+                {
+                    // pUser 只要非空即可；驱动会原样回传
+                    void *const tag = reinterpret_cast<void *>(static_cast<uintptr_t>(i) + 1);
+                    if (MV_CC_RegisterBuffer(handle, registration->pool_->at(i), registration->pool_->bytes(), tag) !=
+                        MV_OK)
+                    {
+#ifndef NDEBUG
+                        printf("RegisterBuffer fail at #%u\n", i);
+#endif
+                        return nullptr; // 已注册的部分由析构函数注销
+                    }
+                    ++registration->registered_;
+                }
+                return registration;
+            }
+
+            ~RegisteredBuffers() { unregister(); }
+
+            RegisteredBuffers(const RegisteredBuffers &) = delete;
+            RegisteredBuffers &operator=(const RegisteredBuffers &) = delete;
+
+            void unregister()
+            {
+                if (!device_ || registered_ == 0)
+                    return;
+
+                void *const handle = device_->nativeHandle();
+                if (handle)
+                {
+                    for (unsigned int i = 0; i < registered_; ++i)
+                        MV_CC_UnRegisterBuffer(handle, pool_->at(i));
+                }
+                registered_ = 0;
+            }
+
+        private:
+            RegisteredBuffers(std::shared_ptr<DeviceSession> device, std::shared_ptr<PixelPool> pool)
+                : device_(std::move(device)), pool_(std::move(pool))
+            {
+            }
+
+            std::shared_ptr<DeviceSession> device_;
+            std::shared_ptr<PixelPool> pool_;
+            unsigned int registered_ = 0;
+        };
+
+        // ============================================================
+        // 一帧的像素所有权：析构时把这块驱动缓存交还。
+        // 同时持有设备会话与缓存池，保证"帧还在用"时它们不会被提前销毁。
+        // ============================================================
+        class MvsPixelLease final : public pv::PixelLease
+        {
+        public:
+            MvsPixelLease(std::shared_ptr<DeviceSession> device, std::shared_ptr<PixelPool> pool, MV_FRAME_OUT frame)
+                : device_(std::move(device)), pool_(std::move(pool)), frame_(frame)
+            {
+                data_ = frame_.pBufAddr;
+                size_ = frame_.stFrameInfo.nFrameLen;
+            }
+
+            ~MvsPixelLease() override
+            {
+                // 归还给驱动：驱动随后才会复用这块缓存
+                device_->releaseFrame(frame_);
+            }
+
+        private:
+            std::shared_ptr<DeviceSession> device_;
+            // 只用于延长缓存池寿命，不直接访问；缓存指针指向池内
+            std::shared_ptr<PixelPool> pool_;
+            MV_FRAME_OUT frame_{};
+        };
     } // namespace
 
     // ============================================================
@@ -70,7 +206,7 @@ namespace hikcamare
 
     std::shared_ptr<MvsRuntime> MvsRuntime::acquire()
     {
-        // weak 引用：所有持有者都释放后允许重新初始化，避免"用完即废"的进程内单例
+        // weak 引用：所有持有者都释放后允许重新初始化
         static std::mutex mtx;
         static std::weak_ptr<MvsRuntime> cached;
 
@@ -188,11 +324,10 @@ namespace hikcamare
             std::lock_guard<std::mutex> lk(mtx_);
             if (in_flight_ != 0)
             {
-                // 还有 payload 引用 SDK 图像缓存：此时关设备会释放这些内存，
-                // 而 Zenoh 传输线程稍后仍会按这些指针取数据（悬空）。
+                // 还有在途帧：此时关设备会释放这些内存，而交付方稍后仍可能访问（悬空）。
                 // 由调用方保证本函数只在取流停止且帧归还后才被调用。
 #ifndef NDEBUG
-                printf("Close Device skipped: %zu frame(s) still held by Zenoh\n", in_flight_);
+                printf("Close Device skipped: %zu frame(s) still held\n", in_flight_);
 #endif
                 return;
             }
@@ -234,6 +369,18 @@ namespace hikcamare
         if (nRet == MV_OK)
             out = value.nCurValue;
         return nRet;
+    }
+
+    uint64_t DeviceSession::payloadSize() const
+    {
+        if (!handle_)
+            return 0;
+
+        uint64_t size = 0;
+        unsigned int alignment = 0;
+        if (MV_CC_GetPayloadSize(handle_, &size, &alignment) != MV_OK)
+            return 0;
+        return size;
     }
 
     int DeviceSession::latchTimestamp(uint64_t &unix_ns, uint64_t &device_ticks) const
@@ -289,6 +436,7 @@ namespace hikcamare
         if (in_flight_ > 0)
             --in_flight_;
 
+        // handle_ 为空说明设备已关闭，此时驱动缓存随设备一起失效，无需（也不能）归还
         if (handle_)
         {
             const int nRet = MV_CC_FreeImageBuffer(handle_, &frame);
@@ -321,9 +469,9 @@ namespace hikcamare
     // detach() 确认回调退出后才断开环，保证 SDK 永远不会拿到悬空指针。
     struct Grabber::CallbackContext
     {
-        FrameHandler handler;                             // 发布处理器
+        FrameHandler handler;
         std::function<void(MV_FRAME_OUT *)> releaseFrame; // 停止取流期间到达的帧：不再发布，但要归还
-        std::atomic<bool> publishing{false};              // 发布闸门
+        std::atomic<bool> publishing{false};
         std::shared_ptr<CallbackContext> self;
         std::atomic<bool> in_callback{false};
     };
@@ -337,7 +485,7 @@ namespace hikcamare
             if (ctx->publishing.load())
                 ctx->handler(frame);
             else
-                ctx->releaseFrame(frame); // 停止取流期间：直接归还，避免 SDK 缓存节点被占住
+                ctx->releaseFrame(frame); // 停止取流期间：直接归还，避免驱动缓存被占住
         }
         catch (const std::exception &e)
         {
@@ -362,14 +510,17 @@ namespace hikcamare
 
         void *const handle = device->nativeHandle();
 
-        // 回调取图时图像缓存要在发布完之后才归还，节点数必须够用（默认只有 1 个）
-        int nRet = MV_CC_SetImageNodeNum(handle, buffer_nodes);
-        if (nRet != MV_OK)
+        // buffer_nodes == 0 表示调用方已把自有缓冲区注册给驱动，SDK 不需要自己的缓存节点
+        if (buffer_nodes > 0)
         {
+            const int nRet = MV_CC_SetImageNodeNum(handle, buffer_nodes);
+            if (nRet != MV_OK)
+            {
 #ifndef NDEBUG
-            printf("SetImageNodeNum fail! [0x%x]\n", nRet);
+                printf("SetImageNodeNum fail! [0x%x]\n", nRet);
 #endif
-            return nRet;
+                return nRet;
+            }
         }
 
         auto ctx = std::make_shared<CallbackContext>();
@@ -379,7 +530,7 @@ namespace hikcamare
         ctx->self = ctx; // 自持，直到 detach() 确认回调已退出
 
         // bAutoFree=false：回调返回后 SDK 不回收图像缓存，由处理器归还（零拷贝的前提）
-        nRet = MV_CC_RegisterImageCallBackEx2(handle, &Grabber::Trampoline, ctx.get(), false);
+        const int nRet = MV_CC_RegisterImageCallBackEx2(handle, &Grabber::Trampoline, ctx.get(), false);
         if (nRet != MV_OK)
         {
 #ifndef NDEBUG
@@ -421,9 +572,8 @@ namespace hikcamare
         if (!grabbing_ || !handle_)
             return MV_OK; // 幂等
 
-        // 先关闭发布闸门：之后到达的帧直接归还。等所有借给 Zenoh 的帧归还后再停流，原因是
-        // MVS 要求 FreeImageBuffer 在取流期间调用（停流后 SDK 已回收缓存池，会返回 MV_E_CALLORDER），
-        // 而且停流后若仍有 payload 在读这些内存，紧接着重启取流就会出现数据竞争。
+        // 先关闭发布闸门：之后到达的帧直接归还。等在途帧都归还后再停流，原因是
+        // MVS 要求 FreeImageBuffer 在取流期间调用（停流后调用会返回 MV_E_CALLORDER）。
         if (ctx_)
             ctx_->publishing.store(false);
         if (device_)
@@ -469,31 +619,8 @@ namespace hikcamare
     }
 
     // ============================================================
-    // 第 4 层：相机门面
+    // 第 4 层：相机门面（pImpl）
     // ============================================================
-
-    // zenoh::Publisher 的 RAII 包装：析构时撤销资源（会话可能已关闭，因此不让异常抛出）
-    class PublisherHandle
-    {
-    public:
-        explicit PublisherHandle(zenoh::Publisher &&publisher) : publisher_(std::move(publisher)) {}
-        ~PublisherHandle()
-        {
-            ZResult err = Z_OK;
-            publisher_.delete_resource(zenoh::Publisher::DeleteOptions::create_default(), &err);
-#ifndef NDEBUG
-            if (err != Z_OK)
-                printf("delete_resource fail! [%d]\n", (int)err);
-#endif
-        }
-        PublisherHandle(const PublisherHandle &) = delete;
-        PublisherHandle &operator=(const PublisherHandle &) = delete;
-
-        void put(Bytes &&payload) const { publisher_.put(std::move(payload)); }
-
-    private:
-        zenoh::Publisher publisher_;
-    };
 
     // 设备 tick -> Unix 纳秒映射。标定结果放在共享对象里：
     // 回调线程原子地读到一致的一组参数，标定线程整体替换。
@@ -527,74 +654,53 @@ namespace hikcamare
         uint64_t offset_ns_ = 0;    // Unix 纳秒偏移量
     };
 
-    // 图像数据零拷贝交给 Zenoh：Bytes 直接引用 SDK 内部图像缓存，
-    // payload 释放（可能在任何 Zenoh 线程）时通过 DeviceSession 归还给 SDK。
-    // 捕获的是 shared_ptr，因此回调晚于相机对象退出也是安全的。
-    static void PublishFrame(const std::shared_ptr<DeviceSession> &device,
-                             const std::shared_ptr<PublisherHandle> &publisher,
+    // 把一节驱动缓存包装成 pv::Frame（元数据 + 像素所有权），交给 sink。
+    static void DeliverFrame(const std::shared_ptr<DeviceSession> &device,
+                             const std::shared_ptr<PixelPool> &pool,
+                             pv::FrameSink *sink,
                              const std::shared_ptr<TimestampState> &clock,
+                             const std::shared_ptr<std::atomic<uint64_t>> &sequence,
                              const std::string &frame_id,
                              MV_FRAME_OUT *frame)
     {
         const MV_FRAME_OUT_INFO_EX &fi = frame->stFrameInfo;
 
-        // 空帧也占着 SDK 缓存节点，必须归还
+        // 空帧也占着驱动缓存，必须归还
         if (frame->pBufAddr == nullptr || fi.nFrameLen == 0)
         {
             device->releaseFrame(*frame);
             return;
         }
 
-        std_msgs::msg::Header header;
+        pv::FrameMeta meta;
+        meta.seq = sequence->fetch_add(1, std::memory_order_relaxed) + 1; // 本相机的单调帧序号
         const uint64_t device_ticks = ((uint64_t)fi.nDevTimeStampHigh << 32) | fi.nDevTimeStampLow;
-        const uint64_t dev_ts_ns = clock->toUnixNs(device_ticks);
+        meta.device_ts_ns = clock->toUnixNs(device_ticks);
+        meta.host_ts_ns = HostNowNs();
+        meta.width = fi.nExtendWidth;
+        meta.height = fi.nExtendHeight;
+        meta.step = (fi.nExtendHeight > 0) ? fi.nFrameLen / fi.nExtendHeight : 0;
+        meta.size = fi.nFrameLen;
+        meta.encoding = PixelTypeToEncoding(fi.enPixelType);
+        meta.frame_num = fi.nFrameNum;
+        std::snprintf(meta.frame_id, sizeof(meta.frame_id), "%s", frame_id.c_str());
 
-#ifdef NDEBUG
-        printf("\rFrame[%u] %ux%u", fi.nFrameNum, fi.nExtendWidth, fi.nExtendHeight);
-#endif
-
-        header.stamp().sec((int32_t)(dev_ts_ns / 1000000000ULL));
-        header.stamp().nanosec((uint32_t)(dev_ts_ns % 1000000000ULL));
-        header.frame_id(frame_id);
-
-        sensor_msgs::msg::Image msg;
-        msg.header(header);
-        msg.height(fi.nExtendHeight);
-        msg.width(fi.nExtendWidth);
-        msg.encoding(PixelTypeToEncoding(fi.enPixelType));
-        msg.is_bigendian(0);
-        msg.step((msg.height() > 0) ? fi.nFrameLen / msg.height() : 0);
-
-        // 只序列化头部（data 留空，长度字段单独写入），图像数据作为独立分片，不产生整帧拷贝
-        std::vector<uint8_t> prefix = photonvision::serialize_msg_prefix(msg, fi.nFrameLen);
-
-        sensor_msgs::msg::CameraInfo cam_info;
-        cam_info.header(header);
-        cam_info.height(fi.nExtendHeight);
-        cam_info.width(fi.nExtendWidth);
-
-        Bytes::Writer writer;
-        writer.append(Bytes(std::move(prefix)));
-
+        // 交出去之前先记账；PixelLease 析构时归还
         device->holdFrame();
-        // 借用 SDK 图像缓存；payload 强引用 device，因此归还前设备不会被关闭
-        writer.append(Bytes(frame->pBufAddr, fi.nFrameLen,
-                            [device, out = *frame](uint8_t *)
-                            {
-                                device->releaseFrame(out);
-                            }));
-
-        publisher->put(std::move(writer).finish());
-        publisher->put(photonvision::serialize_msg(cam_info));
+        auto lease = std::make_unique<MvsPixelLease>(device, pool, *frame);
+        sink->publish(std::make_unique<const pv::Frame>(meta, std::move(lease)));
     }
 
-    // 门面实现细节：设备会话、发布者、取流会话、时标映射，全部用智能指针持有
+    // 门面实现细节：设备会话、sink、缓存池、注册、取流会话、时标映射
     struct HikCamare::Impl
     {
         std::shared_ptr<DeviceSession> device;
-        std::shared_ptr<PublisherHandle> publisher;
+        std::shared_ptr<pv::FrameSink> sink;
+        std::shared_ptr<PixelPool> pool;
+        std::unique_ptr<RegisteredBuffers> registration; // 需先于 pool 销毁
         std::shared_ptr<TimestampState> clock = std::make_shared<TimestampState>();
-        std::unique_ptr<Grabber> grabber; // 最后声明：先于发布会话销毁
+        std::shared_ptr<std::atomic<uint64_t>> sequence = std::make_shared<std::atomic<uint64_t>>(0);
+        std::unique_ptr<Grabber> grabber; // 最后声明：最先销毁
 
         bool active() const { return device && device->isOpen(); }
     };
@@ -627,10 +733,12 @@ namespace hikcamare
         return *this;
     }
 
-    int HikCamare::activate(const DeviceList &devices, const PublisherFactory &makePublisher)
+    int HikCamare::activate(const DeviceList &devices, std::shared_ptr<pv::FrameSink> sink, Options options)
     {
         if (impl_->active())
             return MV_OK; // 幂等
+        if (!sink)
+            return MV_E_GC_GENERIC;
 
         const MV_CC_DEVICE_INFO *info = devices.findBySerial(sn_code_);
         if (!info)
@@ -641,16 +749,18 @@ namespace hikcamare
             return MV_E_GC_GENERIC;
         }
 
+        impl_->sink = std::move(sink);
+
         impl_->device = std::make_shared<DeviceSession>();
         int nRet = impl_->device->open(info);
         if (nRet != MV_OK)
         {
-            impl_->device.reset();
+            deactivate();
             return nRet;
         }
         cam_name_ = impl_->device->userDefinedName();
 
-        // 设置为连续采集模式（关闭触发），否则 StartGrabbing 会失败 TODO: ???
+        // 连续采集模式（关闭触发），否则 StartGrabbing 会失败
         nRet = impl_->device->setEnumUInt("TriggerMode", 0);
         if (nRet != MV_OK)
         {
@@ -676,29 +786,56 @@ namespace hikcamare
         printf("DeviceTimestampIncrement = %llu ns/tick\n", increment_ns);
 #endif
 
-        nRet = calibrateTimestamp();
-        if (nRet != MV_OK)
+        if (calibrateTimestamp() != MV_OK)
         {
             deactivate();
-            return nRet;
+            return MV_E_CALLORDER;
         }
 
-        impl_->publisher = std::make_shared<PublisherHandle>(
-            makePublisher(cam_name_.empty() ? sn_code_ : cam_name_));
+        // 缓冲区池：驱动直接往这里写，帧交付时把所有权转给 MVS 之外的使用方
+        const uint64_t payload = impl_->device->payloadSize();
+        impl_->pool = PixelPool::create(options.buffers, static_cast<size_t>(payload));
+        if (!impl_->pool)
+        {
+#ifndef NDEBUG
+            printf("Create pixel pool fail (%u x %llu)\n", options.buffers,
+                   static_cast<unsigned long long>(payload));
+#endif
+            deactivate();
+            return MV_E_RESOURCE;
+        }
 
-        // 处理器只捕获智能指针：回调晚于本对象退出时依然安全
+        impl_->registration = RegisteredBuffers::create(impl_->device, impl_->pool);
+        if (!impl_->registration)
+        {
+#ifndef NDEBUG
+            printf("Register buffers fail\n");
+#endif
+            deactivate();
+            return MV_E_RESOURCE;
+        }
+#ifndef NDEBUG
+        printf("  zero-copy: %u buffers x %llu bytes (%.1f MB)\n", options.buffers,
+               static_cast<unsigned long long>(payload),
+               static_cast<double>(options.buffers) * static_cast<double>(payload) / (1024.0 * 1024.0));
+#endif
+
+        // 处理器只捕获所需资源，回调晚于本对象退出时依然安全
         const auto device = impl_->device;
-        const auto publisher = impl_->publisher;
+        const auto pool = impl_->pool;
         const auto clock = impl_->clock;
-        const std::string frame_id = cam_name_;
+        const auto sequence = impl_->sequence;
+        const std::string frame_id = cam_name_.empty() ? sn_code_ : cam_name_;
+        pv::FrameSink *const sink_ptr = impl_->sink.get();
 
         impl_->grabber = std::make_unique<Grabber>();
-        nRet = impl_->grabber->attach(impl_->device,
-                                     [device, publisher, clock, frame_id](MV_FRAME_OUT *frame)
-                                     {
-                                         PublishFrame(device, publisher, clock, frame_id, frame);
-                                     },
-                                     kImageBufferNodes);
+        nRet = impl_->grabber->attach(
+            impl_->device,
+            [device, pool, sink_ptr, clock, sequence, frame_id](MV_FRAME_OUT *frame)
+            {
+                DeliverFrame(device, pool, sink_ptr, clock, sequence, frame_id, frame);
+            },
+            0u); // 缓冲区已注册，不需要 SDK 缓存节点
         if (nRet != MV_OK)
         {
             deactivate();
@@ -724,29 +861,31 @@ namespace hikcamare
 
     int HikCamare::deactivate()
     {
-        if (!impl_->device && !impl_->publisher && !impl_->grabber)
+        if (!impl_->device && !impl_->grabber)
             return MV_OK; // 幂等
 
+        // 1. 停流：关闸门 → 等在途帧归还 → StopGrabbing
         if (impl_->grabber)
-            impl_->grabber->detach(); // 停流 + 释放回调上下文（此后不会再有新帧）
+            impl_->grabber->detach();
 
-        // 等 Zenoh 归还所有在途图像缓存（队列拥塞时可能要等到会话销毁才释放）
+        // 2. 注销注册给驱动的缓冲区（必须早于 CloseDevice）
+        impl_->registration.reset();
+
         if (impl_->device)
         {
             const bool drained = impl_->device->waitFramesIdle(std::chrono::milliseconds(kFrameDrainTimeoutMs));
 #ifndef NDEBUG
             if (!drained)
-                printf("Camera %s: %zu frame(s) still held by Zenoh\n", sn_code_.c_str(),
-                       impl_->device->framesInFlight());
+                printf("Camera %s: %zu frame(s) still held\n", sn_code_.c_str(), impl_->device->framesInFlight());
 #endif
-            // 仍有在途帧时 close() 会拒绝关闭：设备在最后一个 payload 释放后才会关闭，
-            // 从而不会出现 Zenoh 读取已释放图像缓存的情况
+            // 仍有在途帧时 close() 会拒绝关闭，避免读到已释放的图像缓存
             impl_->device->close();
         }
 
-        impl_->publisher.reset(); // 析构中撤销 Zenoh 资源
         impl_->grabber.reset();
+        impl_->pool.reset();
         impl_->device.reset();
+        impl_->sink.reset();
 
         return MV_OK;
     }
@@ -765,9 +904,6 @@ namespace hikcamare
         // 与取图回调使用同一套换算：dev_ts_ns = ticks * increment + offset
         const uint64_t offset_ns = unix_ns - device_ticks * impl_->clock->increment();
         impl_->clock->setOffset(offset_ns);
-#ifndef NDEBUG
-        printf("%llu\n", offset_ns);
-#endif
         return MV_OK;
     }
 
