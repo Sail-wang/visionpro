@@ -283,6 +283,8 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 - 时间锚点必须用曝光结束（水印），用曝光开始（`DeviceTimestamp`）做锚点在 AE 下偏移抖动 p95 劣化到 19 ms。
 - OpenCV 的 AprilTag 字典与官方打印图相差 180°，两库的标签坐标系也差一个 `diag(1,-1,-1)`；混用库与打印图前先按 `apriltag-detection-pose` skill 验证朝向。
 - `#pragma pack` 结构体只用 `memcpy` 访问；ARM 上未对齐访问会崩。
+- **预览解码两个坑**：`PvHeader.flags` 的关键帧位是 `0x04`（bit 0 是小端标记）；`h264_qsv` 不设 `forced_idr=1` 时"关键帧"是非 IDR 切片，WebCodecs 永远起不来。WebCodecs `description` 要 avcC 不是 Annex-B（见 `40-server.md` §10.1）。
+- C++ ranged-for 里 `for (auto &x : obj()["key"])` 会绑定到临时对象的子对象（悬空），先把 json 存到局部变量再遍历。
 - Radxa Q8B 上 AprilTag 单核 ~15–22 ms（估算）→ 120 fps 不可能全检，靠 hub 跳帧到 45–65 fps。
 - Windows 原生 PTP 支持有限，多机同步前先验证（决策 #21）。
 

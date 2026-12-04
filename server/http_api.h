@@ -64,6 +64,7 @@ namespace pv::server
             httplib::ws::WebSocket *ws = nullptr;
             std::set<std::string> previews;
             std::set<std::string> topics;
+            std::map<std::string, uint64_t> seen_seq; // sn -> last sent segment seq
         };
         std::mutex ws_mtx_;
         std::map<void *, WsSession> sessions_;

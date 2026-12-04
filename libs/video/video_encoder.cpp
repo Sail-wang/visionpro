@@ -121,6 +121,10 @@ namespace pv::video
                     av_opt_set(ctx_->priv_data, "preset", "veryfast", 0);
                     av_opt_set_int(ctx_->priv_data, "look_ahead", 0, 0);
                     av_opt_set_int(ctx_->priv_data, "async_depth", 1, 0);
+                    // 必须显式要求 IDR：否则 QSV 的关键帧请求可能产出非 IDR 切片（nal type 1），
+                    // WebCodecs 拒绝把它当 key 帧，解码器永远起不来
+                    av_opt_set_int(ctx_->priv_data, "forced_idr", 1, 0);
+                    av_opt_set_int(ctx_->priv_data, "idr_interval", 1, 0);
                 }
             }
 

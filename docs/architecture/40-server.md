@@ -13,7 +13,7 @@
 | 单一工具链 | 与 core/slam 共用 CMake、vcpkg、`libs/wire`、日志 |
 | 复用编解码 | 状态/命令的 JSON 结构与 C++ 结构体一套定义 |
 | 无额外运行期 | 部署就是几个 exe + 一个静态目录 |
-| 前端参考 PhotonVision | 静态 SPA（Vue 3 + Vite），构建产物嵌入或随 exe 分发 |
+| 前端参考 PhotonVision | **v1 用纯静态页面（无框架、无构建）**，`web/` 直接由 server 托管；WebCodecs 解 H.264。Vue/Vite 构建留给 v2（若页面复杂到需要） |
 
 ## 2. 分层
 
@@ -191,11 +191,19 @@ server 用 ffmpeg/libavcodec 解 H.264 → JPEG（仅对请求 `/stream.mjpg` �
 
 ## 10. 前端（参考 PhotonVision）
 
-静态 SPA，Vue 3 + Vite，构建产物放 `web/`。页面：
+**v1 已实现（`web/`，纯静态、无构建步骤）**：`index.html` + `style.css` + `app.js`（ES module）。server 以 `--web-root` 指定目录（默认 `<cwd>/web`）挂到 `/`。页面：
 
-1. **相机页**（对应 PhotonVision 的 Cameras 页）：设备卡片（已配置 / 发现未配置）、预览（WebCodecs canvas）、能力驱动的设置控件（分辨率、曝光、增益、FPS）、管线开关、实时 fps/in-flight/clock 状态。多相机可切换/网格。
-2. **标定页**：ChArUco 参数、预览 + 角点叠加、分箱热力图（哪些姿态/位置缺）、"采集 N/40"、RMS、保存下发。
-3. **定位页**：场地图俯视 + 机器人位姿 + 协方差椭圆 + 轨迹；重置/重定位；外参设计值 vs 估计值。
-4. **设置页**：Zenoh 端点、PTP 状态、日志级别、配置历史/回滚。
+1. **相机**：设备卡片（已发现 / 已配置、Online/Streaming 徽章）、每相机一张 canvas 跑 **WebCodecs** 预览（`avc1` + avcC 描述，长度前缀 NAL；只有含 IDR 的段作 key 帧）、管线表（fps / 延迟 / 后端）、重置相机、重新枚举。
+2. **标定**：ChArUco 参数 → `POST /calibration/intrinsics`（自动把 `calibration` 管线写进配置并下发）→ `GET /calibration/status` 轮询样本数 / 分箱 / camera_info；预览走同一 canvas，叠加层由 core 画进流里。
+3. **定位**：位姿 / 标准差 / 计数、重置 / 重定位、俯视 canvas（场地图 tag + 轨迹 + 协方差椭圆）。
+4. **配置**：YAML 编辑器（`GET /config.yaml`），保存时按 `text/yaml` PUT（server 同时接受 JSON），`If-Match` 用当前 revision；历史按钮提示从 `config/history/<rev>.yaml` 回滚。
+
+WS：文本帧 `state` / `pose`，二进制帧预览（格式见 §6.1）。server 对每个 WS 会话**独立**投递最新段（`peekPreview` 按 seq 去重），多开页面不会互相抢段；预览桥会把最近一次的 SPS/PPS 前插到每一段，中途加入的订阅者立即可解。
 
 前端不感知 Zenoh，全部 HTTP/WS。细节待后端 API 稳定后再定。
+
+### 10.1 已知坑（预览解码）
+
+- `PvHeader.flags` 里 `kFlagKeyframe = 0x04`（bit 2）；bit 0 是小端标记，每帧都有。按 bit 0 判关键帧会把所有帧当 key，WebCodecs 直接拒绝（"marked as key but wasn't a key frame"）。
+- `h264_qsv` 的关键帧请求默认可能产出 **非 IDR** 切片（nal type 1），解码器永远等不到 key 帧。`libs/video` 对 QSV/MF/NVENC 显式设置 `forced_idr=1` + `idr_interval=1`；server 预览桥再按实际 NAL（type 5）重算 keyframe 位。
+- WebCodecs 的 `description` 必须是 **avcC**（AVCDecoderConfigurationRecord），不是 Annex-B；chunk 数据用 4 字节长度前缀（`lengthSizeMinusOne=3`）。

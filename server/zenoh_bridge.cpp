@@ -274,12 +274,28 @@ namespace pv::server
                 if (!wire::decodeH264(d, n, seg, nalus, nullptr))
                     return;
                 std::lock_guard<std::mutex> lk(mtx_);
+                // 编码器只在 IDR 前带 SPS/PPS；中途加入的订阅者拿不到参数集就无法配置解码器。
+                // 记住最近一次的 SPS/PPS 并前插到每一段，保证任意时刻可解。
+                auto &params = preview_params_[sn];
+                for (const auto &n : nalus)
+                    if (n.size() > 0 && ((n[0] & 0x1f) == 7 || (n[0] & 0x1f) == 8))
+                    {
+                        if ((n[0] & 0x1f) == 7) params.first = n; else params.second = n;
+                    }
+                std::vector<std::vector<uint8_t>> out;
+                if (!params.first.empty() && !params.second.empty()) out = {params.first, params.second};
+                for (const auto &n : nalus) out.push_back(n);
                 PreviewFrame &f = latest_preview_[sn];
                 f.sn = sn;
                 f.stamp_ns = seg.stamp_ns;
                 f.seq = seg.header.seq;
-                f.keyframe = (seg.header.flags & 1u) != 0;
-                f.bytes.assign(d, d + n); // 原样透传整段（含 PvHeader），前端 / 探针可解
+                // 关键帧以实际 NAL 为准：IDR 切片（type 5）才是关键帧；core 的 GOP 标记只是提示
+                bool idr = false;
+                for (const auto &n : nalus)
+                    if (n.size() > 0 && (n[0] & 0x1f) == 5) idr = true;
+                f.keyframe = idr;
+                if (idr) seg.header.flags |= wire::kFlagKeyframe; else seg.header.flags &= static_cast<uint8_t>(~wire::kFlagKeyframe);
+                f.bytes = wire::encodeH264(seg, out);
             },
             [] {});
         preview_subs_[sn] = std::move(ps);
@@ -295,6 +311,7 @@ namespace pv::server
             preview_subs_.erase(it);
             std::lock_guard<std::mutex> lk(mtx_);
             latest_preview_.erase(sn);
+            preview_params_.erase(sn);
         }
     }
 
@@ -312,14 +329,14 @@ namespace pv::server
         return it == preview_subs_.end() ? 0 : it->second.refs;
     }
 
-    bool ZenohBridge::takePreview(const std::string &sn, PreviewFrame &out)
+    bool ZenohBridge::peekPreview(const std::string &sn, PreviewFrame &out, uint64_t &seen_seq)
     {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = latest_preview_.find(sn);
-        if (it == latest_preview_.end())
+        if (it == latest_preview_.end() || it->second.seq == seen_seq)
             return false;
         out = it->second;
-        latest_preview_.erase(it);
+        seen_seq = it->second.seq;
         return true;
     }
 

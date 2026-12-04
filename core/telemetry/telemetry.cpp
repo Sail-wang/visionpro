@@ -129,7 +129,7 @@ namespace pv::core
             nlohmann::json pj = nlohmann::json::array();
             for (const auto &[psn, p] : in.pipelines)
                 if (psn == sn)
-                    pj.push_back(p);
+                    pj = p; // p 已是该相机的管线数组（一个 sn 一条）
             cj["pipelines"] = pj;
             cameras.push_back(std::move(cj));
         }

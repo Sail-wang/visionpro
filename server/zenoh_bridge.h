@@ -78,8 +78,8 @@ namespace pv::server
         void addPreviewSubscriber(const std::string &sn);
         void removePreviewSubscriber(const std::string &sn);
         int previewSubscriberCount(const std::string &sn) const;
-        // 取走某 sn 的最新段（没有返回 false）
-        bool takePreview(const std::string &sn, PreviewFrame &out);
+        // 读取某 sn 的最新段；seq 比 seen_new 则返回 true 并更新 seen（多会话各自独立消费）
+        bool peekPreview(const std::string &sn, PreviewFrame &out, uint64_t &seen_seq);
 
         // 期望状态查询端：core / slam 启动时 query pv/server/config/desired 反拉
         void setDesiredProvider(std::function<nlohmann::json()> f);
@@ -117,6 +117,7 @@ namespace pv::server
         std::map<std::string, nlohmann::json> devices_; // sn → {sn, vendor, model, transport, configured?}
         std::vector<nlohmann::json> events_;
         std::map<std::string, PreviewFrame> latest_preview_;
+        std::map<std::string, std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> preview_params_; // sn → {SPS, PPS}
     };
 } // namespace pv::server
 

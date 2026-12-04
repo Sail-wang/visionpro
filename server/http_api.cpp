@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "libs/platform/platform.h"
+#include "libs/platform/yaml_json.h"
 
 namespace fs = std::filesystem;
 
@@ -137,10 +138,11 @@ namespace pv::server
             res.set_content(j.dump(), "application/json");
         });
         s.Get("/api/v1/cameras", [this](const httplib::Request &, httplib::Response &res) {
-            json st = zenoh_.coreState();
+            const json st = zenoh_.coreState();
+            const json configured = cfg_.json();
             json out = json::array();
-            const json &cameras = st.contains("cameras") ? st["cameras"] : json::array();
-            for (const auto &c : cfg_.json()["cameras"])
+            const json cameras = st.contains("cameras") ? st["cameras"] : json::array();
+            for (const auto &c : configured["cameras"])
             {
                 json e = c;
                 e["state"] = nullptr;
@@ -203,7 +205,11 @@ namespace pv::server
             json body;
             try
             {
-                body = json::parse(req.body);
+                const std::string ct = req.get_header_value("Content-Type");
+                if (ct.rfind("text/yaml", 0) == 0 || ct.rfind("application/yaml", 0) == 0)
+                    body = platform::yamlToJson(req.body);
+                else
+                    body = json::parse(req.body);
             }
             catch (const std::exception &e)
             {
@@ -258,7 +264,11 @@ namespace pv::server
             json body;
             try
             {
-                body = json::parse(req.body);
+                const std::string ct = req.get_header_value("Content-Type");
+                if (ct.rfind("text/yaml", 0) == 0 || ct.rfind("application/yaml", 0) == 0)
+                    body = platform::yamlToJson(req.body);
+                else
+                    body = json::parse(req.body);
             }
             catch (const std::exception &e)
             {
@@ -510,7 +520,8 @@ namespace pv::server
                 for (const auto &sn : s.previews)
                 {
                     PreviewFrame f;
-                    if (!zenoh_.takePreview(sn, f))
+                    uint64_t &seen = sessions_[k].seen_seq[sn];
+                    if (!zenoh_.peekPreview(sn, f, seen))
                         continue;
                     std::string bin;
                     bin.push_back(static_cast<char>(sn.size()));
@@ -520,7 +531,7 @@ namespace pv::server
                     uint32_t flags = (f.keyframe ? 1u : 0u);
                     bin.append(reinterpret_cast<const char *>(&flags), 4);
                     bin.append(reinterpret_cast<const char *>(f.bytes.data()), f.bytes.size());
-                    s.ws->send(bin);
+                    s.ws->send(bin.data(), bin.size()); // 二进制帧（send(string) 会发文本帧）
                 }
             }
         }

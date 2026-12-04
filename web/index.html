@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>photonvision+</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<header>
+  <h1>photonvision+</h1>
+  <nav id="nav">
+    <button data-view="cameras" class="active">相机</button>
+    <button data-view="calibration">标定</button>
+    <button data-view="slam">定位</button>
+    <button data-view="config">配置</button>
+  </nav>
+  <div id="health" class="pill">连接中…</div>
+</header>
+<main>
+  <!-- 相机 -->
+  <section id="view-cameras" class="view active">
+    <div class="toolbar">
+      <button id="btn-rescan">重新枚举设备</button>
+      <span class="hint">预览使用 WebCodecs（H.264）；未订阅时 core 自动卸载预览管线。</span>
+    </div>
+    <h2>已发现设备</h2>
+    <div id="devices" class="cards"></div>
+    <h2>已配置相机</h2>
+    <div id="cameras" class="cards"></div>
+  </section>
+
+  <!-- 标定 -->
+  <section id="view-calibration" class="view">
+    <div class="panel">
+      <label>相机 <select id="calib-sn"></select></label>
+      <label>方格数 X <input id="calib-sx" type="number" value="5" /></label>
+      <label>方格数 Y <input id="calib-sy" type="number" value="7" /></label>
+      <label>方格边长 (m) <input id="calib-sq" type="number" step="0.001" value="0.04" /></label>
+      <label>标记边长 (m) <input id="calib-mk" type="number" step="0.001" value="0.02" /></label>
+      <label>字典 <select id="calib-dict">
+        <option>DICT_5X5_100</option><option>DICT_6X6_250</option><option>DICT_4X4_50</option><option>DICT_7X7_1000</option>
+      </select></label>
+      <button id="calib-start" class="primary">开始标定</button>
+      <button id="calib-cancel">取消</button>
+    </div>
+    <div class="panel">
+      <div>状态：<b id="calib-state">idle</b></div>
+      <progress id="calib-prog" value="0" max="40"></progress>
+      <div id="calib-text" class="mono"></div>
+      <pre id="calib-result" class="mono"></pre>
+    </div>
+    <div class="panel wide">
+      <div class="video-wrap"><canvas id="calib-video" width="960" height="720"></canvas></div>
+      <div class="hint">标定叠加层（角点 / 板轴 / 分箱热区）由 core 画到预览流里。</div>
+    </div>
+  </section>
+
+  <!-- SLAM -->
+  <section id="view-slam" class="view">
+    <div class="panel">
+      <div>模式：<b id="slam-mode">-</b></div>
+      <div>位姿 (map)：<span id="slam-pose" class="mono">-</span></div>
+      <div>位置标准差：<span id="slam-std" class="mono">-</span></div>
+      <div>tags <span id="slam-tags">0</span> · gated <span id="slam-gated">0</span> · unknown <span id="slam-unknown">0</span></div>
+      <button id="slam-reset">重置</button>
+      <button id="slam-reloc">重定位</button>
+    </div>
+    <div class="panel wide">
+      <canvas id="slam-canvas" width="640" height="480"></canvas>
+      <div class="hint">俯视图：场地图 tag（方块）+ 机器人位姿（箭头）+ 协方差椭圆 + 最近轨迹。</div>
+    </div>
+  </section>
+
+  <!-- 配置 -->
+  <section id="view-config" class="view">
+    <div class="toolbar">
+      <span>revision <b id="cfg-rev">-</b></span>
+      <button id="cfg-reload">重新加载</button>
+      <button id="cfg-save" class="primary">保存并下发</button>
+      <span id="cfg-status" class="mono"></span>
+    </div>
+    <textarea id="cfg-editor" spellcheck="false"></textarea>
+    <h3>历史</h3>
+    <div id="cfg-history"></div>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
