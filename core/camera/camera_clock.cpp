@@ -53,10 +53,7 @@ namespace pv::core
         if (gap < 0)
             gap += kWatermarkWindowNs;
         if (gap > 1e9)
-        {
-            anchor_.store(2, std::memory_order_relaxed);
-            return;
-        }
+            return; // 不动 anchor：保持"无"(2) 或锁存降级已建立的 1
 
         anchor_.store(0, std::memory_order_relaxed);
         window_.push_back(raw);

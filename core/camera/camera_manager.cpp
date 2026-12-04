@@ -19,8 +19,19 @@ namespace pv::core
             rt.last_error = err;
     }
 
+    void CameraManager::stopPipelines(Runtime &rt)
+    {
+        for (auto &slot : rt.pipelines)
+            if (slot.runner)
+                slot.runner->stop();
+        for (auto &slot : rt.pipelines)
+            slot.pipeline.reset();
+        rt.pipelines.clear();
+    }
+
     void CameraManager::stopAndClose(Runtime &rt)
     {
+        stopPipelines(rt); // 先停管线（释放它们手里的帧）
         if (rt.camera)
         {
             rt.camera->stop();
@@ -30,6 +41,100 @@ namespace pv::core
         }
         rt.camera.reset();
         rt.hub.reset();
+    }
+
+    // 按 desired 同步管线：新增的 configure+start；消失的 stop；Preview 懒加载卸载后保留 desired 但 Unloaded
+    void CameraManager::syncPipelines(Runtime &rt)
+    {
+        if (!rt.hub || rt.state != CameraState::Streaming)
+        {
+            stopPipelines(rt);
+            return;
+        }
+        if (!pipeline_ctx_factory_)
+            return;
+        const std::string sn = rt.desired.serial;
+        const std::string alias = rt.desired.alias;
+        const std::string thread_prefix = "pv-core:" + (alias.empty() ? sn : alias) + "/";
+
+        // 1) 移除不再 desired 的
+        for (auto it = rt.pipelines.begin(); it != rt.pipelines.end();)
+        {
+            const bool still = std::any_of(rt.desired.pipelines.begin(), rt.desired.pipelines.end(),
+                                           [&](const PipelineDesiredRuntime &d) { return d.name == it->desired.name; });
+            if (!still)
+            {
+                if (it->runner)
+                    it->runner->stop();
+                it = rt.pipelines.erase(it);
+            }
+            else
+                ++it;
+        }
+        // 2) Preview 懒加载：runner 请求卸载 → stop（保留 slot，状态 Unloaded），订阅者回来再 start
+        for (auto &slot : rt.pipelines)
+            if (slot.runner && slot.runner->wantUnload())
+            {
+                slot.runner->stop();
+                slot.runner.reset();
+                slot.pipeline.reset();
+            }
+        // 3) 新增 / 重建
+        for (const auto &d : rt.desired.pipelines)
+        {
+            auto it = std::find_if(rt.pipelines.begin(), rt.pipelines.end(),
+                                   [&](const Runtime::PipelineSlot &s) { return s.desired.name == d.name; });
+            if (it != rt.pipelines.end())
+            {
+                // 配置变了 → 重建
+                if (it->desired.type != d.type || it->desired.config != d.config)
+                {
+                    if (it->runner)
+                        it->runner->stop();
+                    *it = Runtime::PipelineSlot{};
+                    it->desired = d;
+                }
+                else if (it->runner)
+                    continue; // 已在跑
+                else
+                    it->desired = d; // Unloaded（懒加载卸载后）：尝试重新 start
+            }
+            else
+            {
+                Runtime::PipelineSlot slot;
+                slot.desired = d;
+                rt.pipelines.push_back(std::move(slot));
+                it = std::prev(rt.pipelines.end());
+            }
+            if (it->pipeline)
+                continue;
+            it->pipeline = PipelineRegistry::instance().create(d.type);
+            if (!it->pipeline)
+                continue;
+            PipelineSettings ps;
+            ps.type = d.type;
+            ps.name = d.name;
+            ps.config = d.config;
+            PipelineContext ctx = pipeline_ctx_factory_(sn, alias);
+            if (!it->pipeline->configure(ps, ctx).ok())
+            {
+                it->pipeline.reset();
+                continue;
+            }
+            it->runner = std::make_unique<PipelineRunner>();
+            it->runner->start(*rt.hub, it->pipeline, thread_prefix + d.name, shutdown_flag_);
+        }
+    }
+
+    std::shared_ptr<IPipeline> CameraManager::pipelineInstance(const std::string &sn, const std::string &name) const
+    {
+        auto it = runtimes_.find(sn);
+        if (it == runtimes_.end())
+            return nullptr;
+        for (const auto &slot : it->second->pipelines)
+            if (slot.desired.name == name)
+                return slot.pipeline;
+        return nullptr;
     }
 
     Status CameraManager::openCamera(Runtime &rt, const DeviceInfo &info, uint64_t now_ns)
@@ -109,6 +214,8 @@ namespace pv::core
                 transition(rt, CameraState::Degraded, st.message);
             }
         }
+        if (rt.state == CameraState::Streaming)
+            syncPipelines(rt);
     }
 
     std::vector<std::string> CameraManager::setDesired(std::vector<CameraDesired> desired)
@@ -251,7 +358,11 @@ namespace pv::core
             {
                 reconcile(*rt, now_ns, present);
             }
-            // Faulted：等用户 reset；Streaming：不动；Disabled：不动
+            else if (rt->state == CameraState::Streaming)
+            {
+                syncPipelines(*rt); // 懒加载卸载后重新挂载 / 配置变化
+            }
+            // Faulted：等用户 reset；Disabled：不动
         }
     }
 
@@ -287,6 +398,17 @@ namespace pv::core
             }
             if (rt->hub)
                 s.hub = rt->hub->stats();
+            for (const auto &slot : rt->pipelines)
+            {
+                PipelineRuntimeStats ps;
+                ps.name = slot.desired.name;
+                ps.type = slot.desired.type;
+                ps.state = slot.runner ? slot.runner->state() : PipelineState::Unloaded;
+                ps.want_unload = slot.runner && slot.runner->wantUnload();
+                if (slot.pipeline)
+                    ps.stats = slot.pipeline->stats();
+                s.pipelines.push_back(std::move(ps));
+            }
             out.push_back(std::move(s));
         }
         return out;

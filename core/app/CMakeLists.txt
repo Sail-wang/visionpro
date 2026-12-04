@@ -1,4 +1,4 @@
-﻿# photonvision-core：视觉核心进程
+# photonvision-core：视觉核心进程
 add_executable(photonvision_core
     config.cpp
     core_app.cpp
@@ -11,6 +11,7 @@ target_link_libraries(photonvision_core PRIVATE
     photonvision_telemetry
     photonvision_camera
     photonvision_camera_loader
+    photonvision_pipeline_preview
     photonvision_discovery
     photonvision_protocol
     photonvision_platform

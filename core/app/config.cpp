@@ -215,6 +215,7 @@ namespace pv::core
             else if (a == "--buffers") o.buffers = static_cast<unsigned>(std::stoi(next()));
             else if (a == "--seconds") o.seconds = std::stod(next());
             else if (a == "--sn") o.sns.push_back(next());
+            else if (a == "--preview") o.with_preview = true;
         }
         return o;
     }

@@ -10,7 +10,7 @@ add_library(photonvision_camera STATIC
 )
 pv_target_common(photonvision_camera)
 target_include_directories(photonvision_camera PUBLIC "${CMAKE_SOURCE_DIR}")
-target_link_libraries(photonvision_camera PUBLIC photonvision_core_common photonvision_discovery)
+target_link_libraries(photonvision_camera PUBLIC photonvision_core_common photonvision_discovery photonvision_pipeline)
 
 if(PV_WITH_HIK)
     # 驱动装载层依赖 camera(接口/时钟) 与 hik(实现)，单独成库以避免循环链接

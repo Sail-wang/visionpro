@@ -29,11 +29,19 @@
 #include "core/camera/icamera.h"
 #include "core/common/status.h"
 #include "core/discovery/device_registry.h"
+#include "core/pipeline/pipeline.h"
 #include "libs/protocol/frame_hub.h"
 
 namespace pv::core
 {
     // 一台相机的期望状态（来自 server 下发的配置，已校验）
+    // 一条管线的期望状态（desired 里的 pipelines[i]）
+    struct PipelineDesiredRuntime
+    {
+        std::string type;
+        std::string name;
+        nlohmann::json config = nlohmann::json::object();
+    };
     struct CameraDesired
     {
         std::string serial;
@@ -43,6 +51,16 @@ namespace pv::core
         CameraSettings settings;
         unsigned hub_slots = 4;
         unsigned buffers = 8;
+        std::vector<PipelineDesiredRuntime> pipelines; // 管线列表（按 type/name/config）
+    };
+
+    struct PipelineRuntimeStats
+    {
+        std::string name;
+        std::string type;
+        PipelineState state = PipelineState::Unloaded;
+        PipelineStats stats;
+        bool want_unload = false;
     };
 
     struct CameraRuntimeStats
@@ -54,10 +72,14 @@ namespace pv::core
         CameraStats camera;
         ClockInfo clock;
         HubStats hub;
+        std::vector<PipelineRuntimeStats> pipelines;
     };
+
 
     // 创建相机实例（按 vendor）
     using DriverFactory = std::function<CameraPtr(const std::string &vendor, const std::string &serial)>;
+    // 为某台相机创建 PipelineContext（CoreApp 注入发布 / 日志 / 订阅者计数能力）
+    using PipelineContextFactory = std::function<PipelineContext(const std::string &sn, const std::string &alias)>;
     // 海康专用：用枚举得到的 SDK 指针打开（控制线程调用；指针只在调用内有效）
     using NativeOpener = std::function<Status(ICamera &cam, const std::string &sn, const CameraSettings &)>;
 
@@ -87,6 +109,12 @@ namespace pv::core
 
         // 设置海康原生打开器（可选；没有则 hik 相机 open 会失败并进 Degraded）
         void setNativeOpener(NativeOpener opener) { native_opener_ = std::move(opener); }
+        // 注入 PipelineContext 工厂（没有则管线不启动）
+        void setPipelineContextFactory(PipelineContextFactory f) { pipeline_ctx_factory_ = std::move(f); }
+        // 全局停止标志（传给每个 Runner）
+        void setShutdownFlag(std::atomic<bool> *flag) { shutdown_flag_ = flag; }
+        // 取某相机某条管线的实例（标定 overlay 注入用；找不到返回 nullptr）
+        std::shared_ptr<IPipeline> pipelineInstance(const std::string &sn, const std::string &name) const;
 
         // 事件：断线（来自 SDK 异常回调，任意线程）→ 只入队，下次 tick 处理
         void notifyDisconnect(const std::string &sn);
@@ -116,6 +144,13 @@ namespace pv::core
             CameraDesired desired;
             CameraPtr camera;
             std::unique_ptr<FrameHub> hub;
+            struct PipelineSlot
+            {
+                PipelineDesiredRuntime desired;
+                std::shared_ptr<IPipeline> pipeline;
+                std::unique_ptr<PipelineRunner> runner;
+            };
+            std::vector<PipelineSlot> pipelines;
             CameraState state = CameraState::NotFound;
             std::string last_error;
             int open_failures = 0;
@@ -130,10 +165,14 @@ namespace pv::core
         Status openCamera(Runtime &rt, const DeviceInfo &info, uint64_t now_ns);
         void stopAndClose(Runtime &rt);
         void transition(Runtime &rt, CameraState s, const std::string &err = {});
+        void syncPipelines(Runtime &rt);
+        void stopPipelines(Runtime &rt);
 
         DeviceRegistry &registry_;
         DriverFactory factory_;
         NativeOpener native_opener_;
+        PipelineContextFactory pipeline_ctx_factory_;
+        std::atomic<bool> *shutdown_flag_ = nullptr;
         CameraManagerConfig cfg_;
         std::vector<CameraDesired> desired_;
         std::unordered_map<std::string, std::unique_ptr<Runtime>> runtimes_;

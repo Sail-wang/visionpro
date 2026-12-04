@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "core/pipelines/preview/preview_pipeline.h"
 #include "libs/platform/device_watcher.h"
 #include "libs/platform/platform.h"
 
@@ -226,6 +227,13 @@ namespace pv::core
                 s.fps = 120;
                 s.exposure_us = 4000;
                 c.camera.settings = s;
+                if (opt_.with_preview)
+                {
+                    PipelineDesired pd;
+                    pd.type = "preview";
+                    pd.name = "preview";
+                    c.pipelines.push_back(std::move(pd));
+                }
                 d.cameras.push_back(std::move(c));
             }
             desired_ = std::move(d);
@@ -253,6 +261,37 @@ namespace pv::core
         std::cerr << "[core] desired pull failed (" << err << "), using cache" << std::endl;
         if (loadCachedDesired(desired_))
             return Status::Ok();
+        if (!opt_.config_path.empty())
+            if (loadDesiredFromYaml(opt_.config_path, desired_).ok())
+                return Status::Ok();
+        // 都没有：用 --sn 构造最小 desired（冒烟 / 首次启动无后端）
+        if (!opt_.sns.empty())
+        {
+            DesiredState d;
+            for (const auto &sn : opt_.sns)
+            {
+                CameraConfig c;
+                c.camera.serial = sn;
+                c.camera.alias = sn;
+                CameraSettings s;
+                s.pixel_format = "Mono8";
+                s.width = 1440;
+                s.height = 1080;
+                s.fps = 120;
+                s.exposure_us = 4000;
+                c.camera.settings = s;
+                if (opt_.with_preview)
+                {
+                    PipelineDesired pd;
+                    pd.type = "preview";
+                    pd.name = "preview";
+                    c.pipelines.push_back(std::move(pd));
+                }
+                d.cameras.push_back(std::move(c));
+            }
+            desired_ = std::move(d);
+            return Status::Ok();
+        }
         return Status::error(1, "no desired state available");
     }
 
@@ -267,6 +306,14 @@ namespace pv::core
             CameraDesired cd = c.camera;
             cd.hub_slots = opt_.hub_slots;
             cd.buffers = opt_.buffers;
+            for (const auto &p : c.pipelines)
+            {
+                PipelineDesiredRuntime pd;
+                pd.type = p.type;
+                pd.name = p.name;
+                pd.config = p.config;
+                cd.pipelines.push_back(std::move(pd));
+            }
             cams.push_back(std::move(cd));
         }
         if (!standalone_ && !opt_.sns.empty())
@@ -278,7 +325,67 @@ namespace pv::core
                     filtered.push_back(std::move(c));
             cams = std::move(filtered);
         }
+        cameras_->setPipelineContextFactory([this](const std::string &sn, const std::string &alias) {
+            return makePipelineContext(sn, alias);
+        });
+        cameras_->setShutdownFlag(&shutdown_flag_);
         cameras_->setDesired(std::move(cams));
+    }
+
+    zenoh_io::Publisher &CoreApp::publisherFor(const std::string &key, PublishQos qos)
+    {
+        auto it = topic_pubs_.find(key);
+        if (it != topic_pubs_.end())
+            return *it->second;
+        auto pub = std::make_unique<zenoh_io::Publisher>();
+        zenoh_io::Qos zq = qos == PublishQos::RealTimeDrop ? zenoh_io::Qos::RealTimeDrop
+                       : qos == PublishQos::DataBlock ? zenoh_io::Qos::DataBlock
+                                                      : zenoh_io::Qos::DataDrop;
+        if (pub->declare(zenoh_, key, zq).ok())
+            logLine("info", "declared publisher " + key);
+        auto *raw = pub.get();
+        topic_pubs_[key] = std::move(pub);
+        return *raw;
+    }
+
+    void CoreApp::logLine(const std::string &level, const std::string &msg)
+    {
+        const uint64_t now = platform::unixNowNs();
+        telemetry_.events().push(level, "pipeline", "", msg, now);
+        std::cerr << "[" << level << "] " << msg << std::endl;
+    }
+
+    PipelineContext CoreApp::makePipelineContext(const std::string &sn, const std::string &alias)
+    {
+        PipelineContext ctx;
+        ctx.serial = sn;
+        ctx.alias = alias;
+        ctx.shutdown = &shutdown_flag_;
+        if (!standalone_)
+        {
+            ctx.publish = [this](const std::string &key, const uint8_t *data, size_t size, PublishQos qos) {
+                auto &pub = publisherFor(key, qos);
+                return pub.put(data, size);
+            };
+            ctx.publishJson = [this](const std::string &key, const nlohmann::json &j) {
+                auto &pub = publisherFor(key, PublishQos::DataDrop);
+                return pub.putString(j.dump());
+            };
+            ctx.subscriberCount = [this](const std::string &key) -> int {
+                auto it = topic_pubs_.find(key);
+                if (it == topic_pubs_.end())
+                    return -1;
+                return it->second->hasSubscriberTracking() ? it->second->subscriberCount() : -1;
+            };
+        }
+        else
+        {
+            // standalone：无 Zenoh；preview 需要订阅者才挂载，这里视为始终有 1 个订阅者（冒烟）
+            ctx.subscriberCount = [](const std::string &) -> int { return 1; };
+            ctx.publish = [](const std::string &, const uint8_t *, size_t, PublishQos) { return true; };
+        }
+        ctx.log = [this](const std::string &level, const std::string &msg) { logLine(level, msg); };
+        return ctx;
     }
 
     CommandResult CoreApp::onCommand(const std::string &op, const nlohmann::json &args)
@@ -359,25 +466,53 @@ namespace pv::core
         last_state_ns_.store(now);
 
         TelemetryInput in;
+        fillTelemetryInput(in, now);
+
+        const auto alerts = telemetry_.checkHealth(in, now);
+        for (const auto &a : alerts)
+            telemetry_.events().pushRateLimited(a, "warn", "health", "core", a, now);
+
+        for (size_t i = 0; i < in.cameras.size(); ++i)
+        {
+            const auto &c = in.cameras[i];
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto &p : c.pipelines)
+                arr.push_back({{"name", p.name}, {"type", p.type}, {"state", toString(p.state)},
+                               {"fps", p.stats.fps}, {"latency_ms", p.stats.latency_ms}, {"frames", p.stats.frames},
+                               {"errors", p.stats.errors}, {"skipped", p.stats.skipped}, {"bytes_out", p.stats.bytes_out},
+                               {"backend", p.stats.backend}, {"want_unload", p.want_unload}});
+            in.pipelines.emplace_back(i < in.camera_sns.size() ? in.camera_sns[i] : std::string(), arr);
+        }
+        const nlohmann::json j = telemetry_.snapshot(in, now);
+        if (state_pub_)
+            state_pub_->putString(j.dump());
+    }
+
+    void CoreApp::fillTelemetryInput(TelemetryInput &in, uint64_t now_ns) const
+    {
         in.revision = desired_.revision;
         in.zenoh_state = zenoh_state_;
         in.devices = registry_.all();
-        const auto snap = cameras_ ? cameras_->snapshot() : std::vector<CameraRuntimeStats>{};
-        in.cameras = snap;
+        in.cameras = cameras_ ? cameras_->snapshot() : std::vector<CameraRuntimeStats>{};
         for (const auto &c : desired_.cameras)
             in.camera_sns.push_back(c.camera.serial);
         if (ptp_)
             in.ptp = ptp_->read();
         in.start_unix_ns = start_ns_;
         in.host_id = host_id_;
-
-        const auto alerts = telemetry_.checkHealth(in, now);
-        for (const auto &a : alerts)
-            telemetry_.events().pushRateLimited(a, "warn", "health", "core", a, now);
-
-        const nlohmann::json j = telemetry_.snapshot(in, now);
-        if (state_pub_)
-            state_pub_->putString(j.dump());
+        in.pipelines.clear();
+        for (size_t i = 0; i < in.cameras.size(); ++i)
+        {
+            const auto &c = in.cameras[i];
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto &p : c.pipelines)
+                arr.push_back({{"name", p.name}, {"type", p.type}, {"state", toString(p.state)},
+                               {"fps", p.stats.fps}, {"latency_ms", p.stats.latency_ms}, {"frames", p.stats.frames},
+                               {"errors", p.stats.errors}, {"skipped", p.stats.skipped}, {"bytes_out", p.stats.bytes_out},
+                               {"backend", p.stats.backend}, {"want_unload", p.want_unload}});
+            in.pipelines.emplace_back(i < in.camera_sns.size() ? in.camera_sns[i] : std::string(), arr);
+        }
+        (void)now_ns;
     }
 
     void CoreApp::publishDiscovery(const std::vector<DiscoveryEvent> &events)
@@ -410,6 +545,8 @@ namespace pv::core
 
         std::signal(SIGINT, onSignal);
         std::signal(SIGTERM, onSignal);
+
+        registerPreviewPipeline(); // 内建管线显式注册（静态库不会被裁掉）；必须在 applyDesired 之前
 
         if (openZenoh().ok() && openCameras().ok())
         {
@@ -466,14 +603,7 @@ namespace pv::core
         if (opt_.seconds > 0 || standalone_)
         {
             TelemetryInput in;
-            in.revision = desired_.revision;
-            in.zenoh_state = zenoh_state_;
-            in.devices = registry_.all();
-            in.cameras = cameras_ ? cameras_->snapshot() : std::vector<CameraRuntimeStats>{};
-            for (const auto &c : desired_.cameras)
-                in.camera_sns.push_back(c.camera.serial);
-            in.start_unix_ns = start_ns_;
-            in.host_id = host_id_;
+            fillTelemetryInput(in, platform::unixNowNs());
             std::cout << "[core] final state: " << telemetry_.snapshot(in, platform::unixNowNs()).dump() << std::endl;
         }
         std::cout << "[core] shutting down" << std::endl;

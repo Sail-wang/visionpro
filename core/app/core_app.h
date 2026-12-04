@@ -49,6 +49,10 @@ namespace pv::core
         std::vector<DeviceInfo> enumerate();
         void applyDesired(const DesiredState &d);
         CommandResult onCommand(const std::string &op, const nlohmann::json &args);
+        PipelineContext makePipelineContext(const std::string &sn, const std::string &alias);
+        zenoh_io::Publisher &publisherFor(const std::string &key, PublishQos qos);
+        void logLine(const std::string &level, const std::string &msg);
+        void fillTelemetryInput(TelemetryInput &in, uint64_t now_ns) const;
         void onTick();
         void publishState(bool force = false);
         void publishDiscovery(const std::vector<DiscoveryEvent> &events);
@@ -63,6 +67,8 @@ namespace pv::core
         std::unique_ptr<zenoh_io::Publisher> discovery_pub_;
         std::unique_ptr<zenoh_io::Queryable> ctrl_queryable_;
         std::unique_ptr<zenoh_io::Subscriber> desired_sub_;
+        std::unordered_map<std::string, std::unique_ptr<zenoh_io::Publisher>> topic_pubs_; // 管线发布者缓存
+        std::atomic<bool> shutdown_flag_{false};
         std::unique_ptr<platform::IDeviceWatcher> watcher_;
         std::unique_ptr<ControlThread> control_;
         std::thread clock_thread_;
