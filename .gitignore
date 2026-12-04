@@ -1,7 +1,8 @@
 build/
 .vscode/
 example/
-test/
 execute/
+vcpkg_installed/
+*.log
 
 CMakeUserPresets.json

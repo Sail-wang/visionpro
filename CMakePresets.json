@@ -1,13 +1,37 @@
 {
-    "version": 2,
+    "version": 3,
+    "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
     "configurePresets": [
         {
-            "name": "vcpkg",
+            "name": "windows",
+            "displayName": "Windows x64 (VS2022 + vcpkg)",
             "generator": "Visual Studio 17 2022",
+            "architecture": "x64",
             "binaryDir": "${sourceDir}/build",
             "cacheVariables": {
                 "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
-            }
+            },
+            "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+        },
+        {
+            "name": "linux",
+            "displayName": "Linux (Ninja + vcpkg)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": {
+                "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+                "CMAKE_BUILD_TYPE": "Release"
+            },
+            "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
         }
+    ],
+    "buildPresets": [
+        { "name": "windows-release", "configurePreset": "windows", "configuration": "Release" },
+        { "name": "windows-debug",   "configurePreset": "windows", "configuration": "Debug" },
+        { "name": "linux-release",   "configurePreset": "linux" }
+    ],
+    "testPresets": [
+        { "name": "windows-release", "configurePreset": "windows", "configuration": "Release", "output": { "outputOnFailure": true } },
+        { "name": "linux-release",   "configurePreset": "linux", "output": { "outputOnFailure": true } }
     ]
 }

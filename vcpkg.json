@@ -1,8 +1,9 @@
 {
   "builtin-baseline": "a0df28c67403290f611347d837ee849fe98e5ad1",
   "dependencies": [
-    "fastcdr",
-    "yaml-cpp",
+    "apriltag",
+    "cpp-httplib",
+    "eigen3",
     {
       "name": "ffmpeg",
       "features": [
@@ -11,6 +12,16 @@
         "openssl",
         "qsv"
       ]
-    }
+    },
+    "gtest",
+    "nlohmann-json",
+    {
+      "name": "opencv4",
+      "features": [
+        "contrib"
+      ]
+    },
+    "spdlog",
+    "yaml-cpp"
   ]
 }
