@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <malloc.h>
@@ -27,6 +28,53 @@ namespace hikcamare
             while (len < max_len && field[len] != 0)
                 ++len;
             return std::string(reinterpret_cast<const char *>(field), len);
+        }
+
+        // 设备时间戳单位的解析：DeviceTimestampIncrement 在不同机型上语义不一致
+        // （多数机型是 ns/tick，部分机型返回的是 tick 频率 Hz），
+        // 因此用「DeviceTimestamp / DeviceUptime」的设备侧比值做判据，uptime 太短时退回按量级判断。
+        int ResolveNsPerTick(void *handle, uint64_t reported, double &ns_per_tick)
+        {
+            ns_per_tick = 0.0;
+            if (!handle)
+                return MV_E_GC_GENERIC;
+
+            MVCC_INTVALUE_EX uptime{};
+            MVCC_INTVALUE_EX stamp{};
+            if (MV_CC_GetIntValueEx(handle, "DeviceUptime", &uptime) == MV_OK &&
+                MV_CC_GetIntValueEx(handle, "DeviceTimestamp", &stamp) == MV_OK &&
+                uptime.nCurValue >= 60 && stamp.nCurValue > 0)
+            {
+                const double ticks_per_s = static_cast<double>(stamp.nCurValue) /
+                                           static_cast<double>(uptime.nCurValue);
+                const double from_freq = 1e9 / ticks_per_s; // ns/tick
+                const auto near = [](double a, double b) { return std::fabs(a - b) / b < 0.05; };
+                if (reported > 0)
+                {
+                    const double as_hz = 1e9 / static_cast<double>(reported);
+                    if (near(as_hz, from_freq))
+                    {
+                        ns_per_tick = as_hz;
+                        return MV_OK;
+                    }
+                    if (near(static_cast<double>(reported), from_freq))
+                    {
+                        ns_per_tick = static_cast<double>(reported);
+                        return MV_OK;
+                    }
+                }
+                ns_per_tick = from_freq;
+                return MV_OK;
+            }
+
+            // uptime 不足（刚上电）时按量级判断：tick 周期不会超过 1 µs
+            if (reported > 0)
+            {
+                ns_per_tick = (reported > 1000) ? 1e9 / static_cast<double>(reported)
+                                                : static_cast<double>(reported);
+                return MV_OK;
+            }
+            return MV_E_GC_GENERIC;
         }
 
         pv::PixelEncoding PixelTypeToEncoding(MvGvspPixelType pixel_type)
@@ -627,15 +675,10 @@ namespace hikcamare
     class TimestampState
     {
     public:
-        void setIncrement(uint64_t increment_ns)
+        void setNsPerTick(double ns_per_tick)
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            increment_ns_ = increment_ns;
-        }
-        uint64_t increment() const
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            return increment_ns_;
+            ns_per_tick_ = ns_per_tick;
         }
         void setOffset(uint64_t offset_ns)
         {
@@ -645,13 +688,13 @@ namespace hikcamare
         uint64_t toUnixNs(uint64_t device_ticks) const
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            return device_ticks * increment_ns_ + offset_ns_;
+            return static_cast<uint64_t>(static_cast<double>(device_ticks) * ns_per_tick_) + offset_ns_;
         }
 
     private:
         mutable std::mutex mtx_;
-        uint64_t increment_ns_ = 0; // DeviceTimestampIncrement: ns per tick
-        uint64_t offset_ns_ = 0;    // Unix 纳秒偏移量
+        double ns_per_tick_ = 0.0; // DeviceTimestamp 一个 tick 对应的纳秒数
+        uint64_t offset_ns_ = 0;   // Unix 纳秒偏移量
     };
 
     // 把一节驱动缓存包装成 pv::Frame（元数据 + 像素所有权），交给 sink。
@@ -771,8 +814,8 @@ namespace hikcamare
             return nRet;
         }
 
-        uint64_t increment_ns = 0;
-        nRet = impl_->device->getIntValue("DeviceTimestampIncrement", increment_ns);
+        uint64_t reported_increment = 0;
+        nRet = impl_->device->getIntValue("DeviceTimestampIncrement", reported_increment);
         if (nRet != MV_OK)
         {
 #ifndef NDEBUG
@@ -781,9 +824,20 @@ namespace hikcamare
             deactivate();
             return nRet;
         }
-        impl_->clock->setIncrement(increment_ns);
+        double ns_per_tick = 0.0;
+        if (ResolveNsPerTick(impl_->device->nativeHandle(), reported_increment, ns_per_tick) != MV_OK ||
+            ns_per_tick <= 0.0)
+        {
 #ifndef NDEBUG
-        printf("DeviceTimestampIncrement = %llu ns/tick\n", increment_ns);
+            printf("Resolve timestamp scale fail!\n");
+#endif
+            deactivate();
+            return MV_E_GC_GENERIC;
+        }
+        impl_->clock->setNsPerTick(ns_per_tick);
+#ifndef NDEBUG
+        printf("DeviceTimestampIncrement = %llu (reported), ns/tick = %.6f\n",
+               static_cast<unsigned long long>(reported_increment), ns_per_tick);
 #endif
 
         if (calibrateTimestamp() != MV_OK)
@@ -901,8 +955,9 @@ namespace hikcamare
         if (nRet != MV_OK)
             return nRet;
 
-        // 与取图回调使用同一套换算：dev_ts_ns = ticks * increment + offset
-        const uint64_t offset_ns = unix_ns - device_ticks * impl_->clock->increment();
+        // 与取图回调使用同一套换算：dev_ts_ns = ticks * ns_per_tick，offset = unix - dev_ts_ns。
+        // 注：unix_ns 在锁存命令返回后才读取，因此偏移天然偏晚一个命令往返（本实验测得 0.5~4 ms）。
+        const uint64_t offset_ns = unix_ns - impl_->clock->toUnixNs(device_ticks);
         impl_->clock->setOffset(offset_ns);
         return MV_OK;
     }
