@@ -1,0 +1,60 @@
+module pv_msgs {
+
+// 单个 AprilTag 观测。位姿在相机光学系（x 右、y 下、z 朝前），角点 TL,TR,BR,BL。
+// 线格式：libs/wire TagObservation（220 B）。
+struct TagObservation {
+    int32 tag_id;
+    uint8 family;        // 0=36h11 1=25h9 2=16h5
+    float corners[8];    // (u,v) x 4
+    float t[3];          // 平移 (m)
+    float q[4];          // x,y,z,w
+    float covariance[36];// 6x6 行优先
+    float decision_margin;
+    float reprojection_px;
+};
+
+// 一帧的观测集合，发布到 pv/cameras/{sn}/tags。
+struct TagObservationArray {
+    int64 stamp_ns;      // PTP 域 Unix ns（采集 = 曝光开始）
+    string serial;       // 相机序列号，char[32]
+    sequence<TagObservation> tags;
+    boolean clock_valid;
+};
+
+// 内参 + 时钟状态，发布到 pv/cameras/{sn}/info。
+struct CameraInfo {
+    int64 stamp_ns;
+    string serial;
+    uint16 width;
+    uint16 height;
+    uint8 model;         // 0=pinhole_radtan 1=pinhole_fov
+    double fx;
+    double fy;
+    double cx;
+    double cy;
+    double dist[4];
+    double rms_reprojection_px;
+    boolean clock_valid;
+};
+
+struct Imu {
+    int64 stamp_ns;
+    double ang_vel[3];
+    double lin_acc[3];
+};
+
+struct Odometry {
+    int64 stamp_ns;
+    double pose[7];      // x y z qx qy qz qw
+    double twist[6];
+    double covariance[36];
+};
+
+struct PoseWithCovarianceStamped {
+    int64 stamp_ns;
+    string frame_id;
+    double pose[7];
+    double covariance[36];
+};
+
+};  // module pv_msgs
