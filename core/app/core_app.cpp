@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "core/pipelines/apriltag/apriltag_pipeline.h"
 #include "core/pipelines/preview/preview_pipeline.h"
 #include "libs/platform/device_watcher.h"
 #include "libs/platform/platform.h"
@@ -234,6 +235,13 @@ namespace pv::core
                     pd.name = "preview";
                     c.pipelines.push_back(std::move(pd));
                 }
+                if (opt_.with_tags)
+                {
+                    PipelineDesired pd;
+                    pd.type = "apriltag";
+                    pd.name = "tags";
+                    c.pipelines.push_back(std::move(pd));
+                }
                 d.cameras.push_back(std::move(c));
             }
             desired_ = std::move(d);
@@ -285,6 +293,13 @@ namespace pv::core
                     PipelineDesired pd;
                     pd.type = "preview";
                     pd.name = "preview";
+                    c.pipelines.push_back(std::move(pd));
+                }
+                if (opt_.with_tags)
+                {
+                    PipelineDesired pd;
+                    pd.type = "apriltag";
+                    pd.name = "tags";
                     c.pipelines.push_back(std::move(pd));
                 }
                 d.cameras.push_back(std::move(c));
@@ -547,6 +562,7 @@ namespace pv::core
         std::signal(SIGTERM, onSignal);
 
         registerPreviewPipeline(); // 内建管线显式注册（静态库不会被裁掉）；必须在 applyDesired 之前
+        registerAprilTagPipeline();
 
         if (openZenoh().ok() && openCameras().ok())
         {

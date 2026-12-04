@@ -68,6 +68,7 @@ namespace pv::core
         double seconds = 0;             // --seconds：运行指定秒数后退出（冒烟）
         std::vector<std::string> sns;   // --sn：只开指定相机（standalone 冒烟）
         bool with_preview = false;      // --preview：standalone 冒烟时挂 preview 管线
+        bool with_tags = false;         // --tags：冒烟时挂 apriltag 管线
     };
 
     CoreOptions parseCoreOptions(int argc, char **argv);

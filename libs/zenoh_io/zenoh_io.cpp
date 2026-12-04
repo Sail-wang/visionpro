@@ -1,6 +1,7 @@
 #include "zenoh_io.h"
 
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <stdexcept>
 
@@ -83,7 +84,7 @@ namespace pv::zenoh_io
                 config.insert_json5("connect/endpoints", arr, &cerr);
             }
             if (!cfg.name.empty())
-                config.insert_json5("name", cfg.name, &cerr);
+                config.insert_json5("name", std::string("\"") + cfg.name + "\"", &cerr);
 
             auto impl = std::make_unique<Impl>();
             zenoh::ZResult err = Z_OK;
@@ -111,6 +112,23 @@ namespace pv::zenoh_io
         catch (...)
         {
             return "open";
+        }
+    }
+
+    size_t Session::peerCount() const
+    {
+        if (!impl_ || !impl_->session)
+            return 0;
+        try
+        {
+            zenoh::ZResult err = Z_OK;
+            auto peers = impl_->session->get_peers_z_id(&err);
+            auto routers = impl_->session->get_routers_z_id(&err);
+            return peers.size() + routers.size();
+        }
+        catch (...)
+        {
+            return 0;
         }
     }
 

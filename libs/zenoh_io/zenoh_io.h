@@ -58,6 +58,7 @@ namespace pv::zenoh_io
         bool isOpen() const { return impl_ != nullptr; }
         void close();
         std::string info() const; // zid / 模式，诊断用
+        size_t peerCount() const; // 已连上的 peer / router 数（诊断）
 
         // 回环端点（测试 / 单机）：返回可 connect 的端点字符串
         static SessionConfig peerLoopback();

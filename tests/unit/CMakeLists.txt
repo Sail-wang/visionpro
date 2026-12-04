@@ -1,4 +1,4 @@
-﻿# 单元测试：纯逻辑模块，不依赖硬件。各模块落地时在此登记。
+# 单元测试：纯逻辑模块，不依赖硬件。各模块落地时在此登记。
 pv_add_test(frame_hub_test frame_hub_test.cpp)
 target_link_libraries(frame_hub_test PRIVATE photonvision_protocol)
 
@@ -19,3 +19,6 @@ target_link_libraries(camera_manager_test PRIVATE photonvision_camera photonvisi
 
 pv_add_test(zenoh_io_test zenoh_io_test.cpp)
 target_link_libraries(zenoh_io_test PRIVATE photonvision_zenoh_io)
+
+pv_add_test(apriltag_pipeline_test apriltag_pipeline_test.cpp)
+target_link_libraries(apriltag_pipeline_test PRIVATE photonvision_pipeline_apriltag)

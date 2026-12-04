@@ -12,6 +12,7 @@ target_link_libraries(photonvision_core PRIVATE
     photonvision_camera
     photonvision_camera_loader
     photonvision_pipeline_preview
+    photonvision_pipeline_apriltag
     photonvision_discovery
     photonvision_protocol
     photonvision_platform

@@ -32,6 +32,9 @@ endif()
 # ============================================================
 if(PV_WITH_OPENCV)
     find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d aruco)
+    if(PV_WITH_OPENCV) # apriltag 随 OpenCV 一起由 vcpkg 提供
+        find_package(apriltag CONFIG REQUIRED)
+    endif()
 endif()
 if(PV_WITH_ZENOH)
     if(NOT PV_ZENOH_ROOT AND WIN32 AND EXISTS "D:/3rd-lib/zenoh-c")

@@ -216,6 +216,7 @@ namespace pv::core
             else if (a == "--seconds") o.seconds = std::stod(next());
             else if (a == "--sn") o.sns.push_back(next());
             else if (a == "--preview") o.with_preview = true;
+            else if (a == "--tags") o.with_tags = true;
         }
         return o;
     }
