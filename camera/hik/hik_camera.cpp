@@ -1,4 +1,4 @@
-#include "hikcamare.hpp"
+#include "hik_camera.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -9,11 +9,13 @@
 #include <thread>
 #include <vector>
 
-#include "frame_sink.h"
-#include "protocol.h"
+#include "libs/platform/platform.h"
+#include "libs/protocol/protocol.h"
 
-namespace hikcamare
+namespace pv::hik
 {
+    using pv::core::CameraClock;
+
     namespace
     {
         // 关设备前等待在途帧归还的最长时间
@@ -49,6 +51,13 @@ namespace hikcamare
                                            static_cast<double>(uptime.nCurValue);
                 const double from_freq = 1e9 / ticks_per_s; // ns/tick
                 const auto near = [](double a, double b) { return std::fabs(a - b) / b < 0.05; };
+                // 实测比值优先：DeviceTimestampIncrement 是标称值（本机实测偏差 0.2%，
+                // 直接用它会带来 ~2 ms/s 的偏移漂移）。Uptime 为秒级分辨率，开机 ≥1 h 时量化噪声 < 280 ppm。
+                if (uptime.nCurValue >= 3600)
+                {
+                    ns_per_tick = from_freq;
+                    return MV_OK;
+                }
                 if (reported > 0)
                 {
                     const double as_hz = 1e9 / static_cast<double>(reported);
@@ -306,6 +315,65 @@ namespace hikcamare
         return {};
     }
 
+    std::string DeviceList::ModelOf(const MV_CC_DEVICE_INFO *info)
+    {
+        if (!info)
+            return {};
+        if (info->nTLayerType & (MV_USB_DEVICE | MV_VIR_USB_DEVICE))
+            return FixedString(info->SpecialInfo.stUsb3VInfo.chModelName,
+                               sizeof(info->SpecialInfo.stUsb3VInfo.chModelName));
+        if (info->nTLayerType & (MV_GIGE_DEVICE | MV_VIR_GIGE_DEVICE))
+            return FixedString(info->SpecialInfo.stGigEInfo.chModelName,
+                               sizeof(info->SpecialInfo.stGigEInfo.chModelName));
+        return {};
+    }
+
+    std::string DeviceList::AddressOf(const MV_CC_DEVICE_INFO *info)
+    {
+        if (!info)
+            return {};
+        char buf[64] = {};
+        if (info->nTLayerType & (MV_USB_DEVICE | MV_VIR_USB_DEVICE))
+        {
+            const auto &u = info->SpecialInfo.stUsb3VInfo;
+            std::snprintf(buf, sizeof(buf), "usb:%u/%u", u.nDeviceAddress, u.nDeviceNumber);
+        }
+        else if (info->nTLayerType & (MV_GIGE_DEVICE | MV_VIR_GIGE_DEVICE))
+        {
+            const auto &g = info->SpecialInfo.stGigEInfo;
+            const unsigned int ip = g.nNetExport; // 主机序
+            std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF,
+                          ip & 0xFF);
+        }
+        return buf;
+    }
+
+    std::vector<DeviceInfo> DeviceList::toDeviceInfos(uint64_t now_ns) const
+    {
+        std::vector<DeviceInfo> out;
+        out.reserve(list_.nDeviceNum);
+        for (unsigned int i = 0; i < list_.nDeviceNum; ++i)
+        {
+            const MV_CC_DEVICE_INFO *info = at(i);
+            if (!info)
+                continue;
+            DeviceInfo d;
+            d.serial = SerialOf(info);
+            if (d.serial.empty())
+                continue;
+            d.vendor = "hik";
+            d.model = ModelOf(info);
+            d.user_defined_name = NameOf(info);
+            d.transport = (info->nTLayerType & (MV_GIGE_DEVICE | MV_VIR_GIGE_DEVICE)) ? "gige" : "usb3";
+            d.address = AddressOf(info);
+            d.first_seen_ns = d.last_seen_ns = now_ns;
+            d.present = true;
+            d.ever_seen = true;
+            out.push_back(std::move(d));
+        }
+        return out;
+    }
+
     const MV_CC_DEVICE_INFO *DeviceList::at(unsigned int index) const
     {
         if (index >= list_.nDeviceNum)
@@ -313,15 +381,6 @@ namespace hikcamare
         return list_.pDeviceInfo[index];
     }
 
-    const MV_CC_DEVICE_INFO *DeviceList::findBySerial(const std::string &sn) const
-    {
-        for (unsigned int i = 0; i < list_.nDeviceNum; ++i)
-        {
-            if (SerialOf(list_.pDeviceInfo[i]) == sn)
-                return list_.pDeviceInfo[i];
-        }
-        return nullptr;
-    }
 
     // ============================================================
     // 第 2 层：设备会话
@@ -381,6 +440,8 @@ namespace hikcamare
             }
         }
 
+        exception_handler_ = nullptr; // 先断开回调，再关设备
+        MV_CC_RegisterExceptionCallBack(handle_, nullptr, nullptr);
         int nRet = MV_CC_CloseDevice(handle_);
         if (nRet != MV_OK)
         {
@@ -405,6 +466,83 @@ namespace hikcamare
         if (!handle_)
             return MV_E_GC_GENERIC;
         return MV_CC_SetEnumValue(handle_, feature, value);
+    }
+
+    int DeviceSession::setInt(const char *feature, uint64_t value) const
+    {
+        if (!handle_)
+            return MV_E_GC_GENERIC;
+        return MV_CC_SetIntValueEx(handle_, feature, static_cast<int64_t>(value));
+    }
+
+    int DeviceSession::setFloat(const char *feature, double value) const
+    {
+        if (!handle_)
+            return MV_E_GC_GENERIC;
+        return MV_CC_SetFloatValue(handle_, feature, static_cast<float>(value));
+    }
+
+    int DeviceSession::getFloat(const char *feature, double &out) const
+    {
+        if (!handle_)
+            return MV_E_GC_GENERIC;
+        MVCC_FLOATVALUE v{};
+        const int nRet = MV_CC_GetFloatValue(handle_, feature, &v);
+        if (nRet == MV_OK)
+            out = static_cast<double>(v.fCurValue);
+        return nRet;
+    }
+
+    int DeviceSession::getBool(const char *feature, bool &out) const
+    {
+        if (!handle_)
+            return MV_E_GC_GENERIC;
+        bool v = false;
+        const int nRet = MV_CC_GetBoolValue(handle_, feature, &v);
+        if (nRet == MV_OK)
+            out = v;
+        return nRet;
+    }
+
+    int DeviceSession::setBool(const char *feature, bool value) const
+    {
+        if (!handle_)
+            return MV_E_GC_GENERIC;
+        return MV_CC_SetBoolValue(handle_, feature, value);
+    }
+
+    namespace
+    {
+        void __stdcall ExceptionTrampoline(unsigned int nMsg, void *pUser)
+        {
+            auto *self = static_cast<DeviceSession *>(pUser);
+            if (self)
+                self->onSdkException(nMsg);
+        }
+    }
+
+    void DeviceSession::setExceptionHandler(std::function<void(unsigned int)> handler)
+    {
+        if (!handle_)
+            return;
+        exception_handler_ = std::move(handler);
+        // pUser 指向本对象；对象由 shared_ptr 持有且 lifetime 覆盖回调注册期（close 时先注销）
+        MV_CC_RegisterExceptionCallBack(handle_, &ExceptionTrampoline, this);
+    }
+
+    void DeviceSession::clearExceptionHandler()
+    {
+        if (handle_ && exception_handler_)
+        {
+            MV_CC_RegisterExceptionCallBack(handle_, nullptr, nullptr);
+        }
+        exception_handler_ = nullptr;
+    }
+
+    void DeviceSession::onSdkException(unsigned int nMsg) const
+    {
+        if (exception_handler_)
+            exception_handler_(nMsg); // 必须非阻塞：只投递事件
     }
 
     int DeviceSession::getIntValue(const char *feature, uint64_t &out) const
@@ -476,6 +614,14 @@ namespace hikcamare
     {
         std::lock_guard<std::mutex> lk(mtx_);
         ++in_flight_;
+        if (in_flight_ > peak_in_flight_)
+            peak_in_flight_ = in_flight_;
+    }
+
+    size_t DeviceSession::peakInFlight() const
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return peak_in_flight_;
     }
 
     void DeviceSession::releaseFrame(MV_FRAME_OUT frame)
@@ -488,10 +634,12 @@ namespace hikcamare
         if (handle_)
         {
             const int nRet = MV_CC_FreeImageBuffer(handle_, &frame);
-#ifndef NDEBUG
             if (nRet != MV_OK)
+            {
+#ifndef NDEBUG
                 printf("FreeImageBuffer fail! [0x%x]\n", nRet);
 #endif
+            }
         }
 
         cv_.notify_all();
@@ -537,6 +685,7 @@ namespace hikcamare
         }
         catch (const std::exception &e)
         {
+            (void)e;
 #ifndef NDEBUG
             printf("Frame handler fail: %s\n", e.what());
 #endif
@@ -667,320 +816,445 @@ namespace hikcamare
     }
 
     // ============================================================
-    // 第 4 层：相机门面（pImpl）
+
+    // ============================================================
+    // 第 4 层：实现 ICamera 的门面（pImpl）
     // ============================================================
 
-    // 设备 tick -> Unix 纳秒映射。标定结果放在共享对象里：
-    // 回调线程原子地读到一致的一组参数，标定线程整体替换。
-    class TimestampState
+    // 一帧的交付：构造 FrameMeta（时钟用 CameraClock），包装 PixelLease，交给 sink。
+    struct DeliverContext
     {
-    public:
-        void setNsPerTick(double ns_per_tick)
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            ns_per_tick_ = ns_per_tick;
-        }
-        void setOffset(uint64_t offset_ns)
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            offset_ns_ = offset_ns;
-        }
-        uint64_t toUnixNs(uint64_t device_ticks) const
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            return static_cast<uint64_t>(static_cast<double>(device_ticks) * ns_per_tick_) + offset_ns_;
-        }
-
-    private:
-        mutable std::mutex mtx_;
-        double ns_per_tick_ = 0.0; // DeviceTimestamp 一个 tick 对应的纳秒数
-        uint64_t offset_ns_ = 0;   // Unix 纳秒偏移量
+        std::shared_ptr<DeviceSession> device;
+        std::shared_ptr<PixelPool> pool; // 只用于延长缓存池寿命
+        std::shared_ptr<CameraClock> clock;
+        std::shared_ptr<std::atomic<uint64_t>> sequence;
+        std::shared_ptr<std::atomic<uint64_t>> delivered;
+        std::shared_ptr<std::atomic<uint64_t>> dropped;
+        std::string frame_id; // 序列号（主键）
     };
 
-    // 把一节驱动缓存包装成 pv::Frame（元数据 + 像素所有权），交给 sink。
-    static void DeliverFrame(const std::shared_ptr<DeviceSession> &device,
-                             const std::shared_ptr<PixelPool> &pool,
-                             pv::FrameSink *sink,
-                             const std::shared_ptr<TimestampState> &clock,
-                             const std::shared_ptr<std::atomic<uint64_t>> &sequence,
-                             const std::string &frame_id,
-                             MV_FRAME_OUT *frame)
+    static void DeliverFrame(const std::shared_ptr<DeliverContext> &ctx, FrameSink *sink, MV_FRAME_OUT *frame)
     {
         const MV_FRAME_OUT_INFO_EX &fi = frame->stFrameInfo;
-
-        // 空帧也占着驱动缓存，必须归还
-        if (frame->pBufAddr == nullptr || fi.nFrameLen == 0)
+        if (frame->pBufAddr == nullptr || fi.nFrameLen == 0 || fi.nExtendHeight == 0)
         {
-            device->releaseFrame(*frame);
+            ctx->device->releaseFrame(*frame); // 空帧也占着驱动缓存，必须归还
+            ctx->dropped->fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
+        const uint64_t host_arrival = pv::platform::unixNowNs();
+        const uint64_t device_ticks = (static_cast<uint64_t>(fi.nDevTimeStampHigh) << 32) | fi.nDevTimeStampLow;
+        const double dev_ns = ctx->clock->deviceTicksToNs(device_ticks);
+
+        // 水印（曝光结束）做锚点：SDK 已解析 nSecondCount/nCycleCount/nCycleOffset。
+        // nSecondCount == 0 && nCycleCount == 0 && nCycleOffset == 0 视为水印未开启。
+        const bool has_wm = !(fi.nSecondCount == 0 && fi.nCycleCount == 0 && fi.nCycleOffset == 0);
+        ctx->clock->onWatermarkFrame(dev_ns, fi.nSecondCount, fi.nCycleCount, fi.nCycleOffset, host_arrival, has_wm);
+
         pv::FrameMeta meta;
-        meta.seq = sequence->fetch_add(1, std::memory_order_relaxed) + 1; // 本相机的单调帧序号
-        const uint64_t device_ticks = ((uint64_t)fi.nDevTimeStampHigh << 32) | fi.nDevTimeStampLow;
-        meta.device_ts_ns = clock->toUnixNs(device_ticks);
-        meta.host_ts_ns = HostNowNs();
+        meta.seq = ctx->sequence->fetch_add(1, std::memory_order_relaxed) + 1;
+        meta.device_ts_ns = static_cast<uint64_t>(ctx->clock->toUnixNs(dev_ns));
+        meta.host_ts_ns = host_arrival;
         meta.width = fi.nExtendWidth;
         meta.height = fi.nExtendHeight;
-        meta.step = (fi.nExtendHeight > 0) ? fi.nFrameLen / fi.nExtendHeight : 0;
+        meta.step = fi.nFrameLen / fi.nExtendHeight;
         meta.size = fi.nFrameLen;
         meta.encoding = PixelTypeToEncoding(fi.enPixelType);
         meta.frame_num = fi.nFrameNum;
-        std::snprintf(meta.frame_id, sizeof(meta.frame_id), "%s", frame_id.c_str());
+        std::snprintf(meta.frame_id, sizeof(meta.frame_id), "%s", ctx->frame_id.c_str());
 
-        // 交出去之前先记账；PixelLease 析构时归还
-        device->holdFrame();
-        auto lease = std::make_unique<MvsPixelLease>(device, pool, *frame);
-        sink->publish(std::make_unique<const pv::Frame>(meta, std::move(lease)));
+        ctx->device->holdFrame();
+        // 交出去之前先记账；MvsPixelLease 析构时归还。
+        auto lease = std::make_unique<MvsPixelLease>(ctx->device, ctx->pool, *frame);
+        sink->publish(pv::makeFrame(meta, std::move(lease)));
+        ctx->delivered->fetch_add(1, std::memory_order_relaxed);
     }
 
-    // 门面实现细节：设备会话、sink、缓存池、注册、取流会话、时标映射
-    struct HikCamare::Impl
+    struct HikCamera::Impl
     {
+        std::shared_ptr<MvsRuntime> runtime; // 必须最先声明：持有 SDK 初始化
         std::shared_ptr<DeviceSession> device;
-        std::shared_ptr<pv::FrameSink> sink;
+        FrameSink *sink = nullptr;          // 不拥有：由 CameraManager 保证生命周期覆盖取流期
         std::shared_ptr<PixelPool> pool;
         std::unique_ptr<RegisteredBuffers> registration; // 需先于 pool 销毁
-        std::shared_ptr<TimestampState> clock = std::make_shared<TimestampState>();
+        std::shared_ptr<CameraClock> clock = std::make_shared<CameraClock>();
         std::shared_ptr<std::atomic<uint64_t>> sequence = std::make_shared<std::atomic<uint64_t>>(0);
+        std::shared_ptr<std::atomic<uint64_t>> delivered = std::make_shared<std::atomic<uint64_t>>(0);
+        std::shared_ptr<std::atomic<uint64_t>> dropped = std::make_shared<std::atomic<uint64_t>>(0);
+        std::shared_ptr<DeliverContext> deliver;
         std::unique_ptr<Grabber> grabber; // 最后声明：最先销毁
+
+        CameraSettings applied;
+        DisconnectHandler on_disconnect;
+        std::atomic<bool> disconnected{false};
+        std::function<void()> notify_control; // 唤醒控制线程（可选）
+        double fps_ema = 0.0;
+        uint64_t fps_last_ns = 0;
+        uint64_t fps_last_frames = 0;
 
         bool active() const { return device && device->isOpen(); }
     };
 
-    HikCamare::HikCamare() : impl_(std::make_unique<Impl>()) {}
-
-    HikCamare::HikCamare(std::string sn_code) : impl_(std::make_unique<Impl>()), sn_code_(std::move(sn_code)) {}
-
-    HikCamare::~HikCamare()
+    HikCamera::HikCamera(std::string serial, Options options)
+        : impl_(std::make_unique<Impl>()), serial_(std::move(serial)), options_(options)
     {
-        deactivate();
+        descriptor_.serial = serial_;
+        descriptor_.vendor = "hik";
+        descriptor_.alias = serial_;
     }
 
-    HikCamare::HikCamare(HikCamare &&other) noexcept
-        : impl_(std::move(other.impl_)), sn_code_(std::move(other.sn_code_)), cam_name_(std::move(other.cam_name_))
+    HikCamera::~HikCamera() { close(); }
+
+    HikCamera::HikCamera(HikCamera &&other) noexcept
+        : impl_(std::move(other.impl_)), serial_(std::move(other.serial_)), descriptor_(std::move(other.descriptor_)),
+          options_(other.options_)
     {
-        other.impl_ = std::make_unique<Impl>(); // 保持 impl_ 永不为空的不变量
+        other.impl_ = std::make_unique<Impl>();
+        other.descriptor_.serial = other.serial_;
     }
 
-    HikCamare &HikCamare::operator=(HikCamare &&other) noexcept
+    HikCamera &HikCamera::operator=(HikCamera &&other) noexcept
     {
         if (this != &other)
         {
-            deactivate();
+            close();
             impl_ = std::move(other.impl_);
-            sn_code_ = std::move(other.sn_code_);
-            cam_name_ = std::move(other.cam_name_);
+            serial_ = std::move(other.serial_);
+            descriptor_ = std::move(other.descriptor_);
+            options_ = other.options_;
             other.impl_ = std::make_unique<Impl>();
         }
         return *this;
     }
 
-    int HikCamare::activate(const DeviceList &devices, std::shared_ptr<pv::FrameSink> sink, Options options)
+    const CameraDescriptor &HikCamera::descriptor() const { return descriptor_; }
+
+    CameraCapabilities HikCamera::capabilities() const
+    {
+        CameraCapabilities c;
+        c.pixel_formats = {"Mono8", "BayerRG8", "RGB8", "BGR8"};
+        c.resolutions = {{1440, 1080}, {720, 540}, {640, 480}};
+        c.fps_max = 120.0;
+        c.exposure_live = true;
+        c.gain_live = true;
+        c.exposure_min_us = 15.0;
+        c.exposure_max_us = 1000000.0;
+        c.gain_min_db = 0.0;
+        c.gain_max_db = 20.0;
+        if (impl_->active())
+        {
+            double v = 0;
+            if (impl_->device->getFloat("ExposureTime", v) == MV_OK)
+                c.exposure_max_us = std::max(c.exposure_max_us, v);
+        }
+        return c;
+    }
+
+    Status HikCamera::open(const DeviceInfo &info, const CameraSettings &settings)
     {
         if (impl_->active())
-            return MV_OK; // 幂等
-        if (!sink)
-            return MV_E_GC_GENERIC;
-
-        const MV_CC_DEVICE_INFO *info = devices.findBySerial(sn_code_);
-        if (!info)
         {
-#ifndef NDEBUG
-            printf("Device %s not find\n", sn_code_.c_str());
-#endif
-            return MV_E_GC_GENERIC;
+            if (impl_->applied == settings || settings.empty())
+                return Status::Ok(); // 幂等
+            close();
         }
+        if (info.serial != serial_)
+            return Status::error(1, "device serial mismatch: " + info.serial + " != " + serial_);
 
-        impl_->sink = std::move(sink);
+        impl_->runtime = MvsRuntime::acquire();
+        if (!impl_->runtime)
+            return Status::error(1, "MV_CC_Initialize failed");
+
+        impl_->device = std::make_shared<DeviceSession>();
+        // open() 需要 MV_CC_DEVICE_INFO：由调用方（控制线程）在枚举后立刻深拷贝的 SDK 指针传入。
+        // 这里通过 info.address/transport 无法还原 SDK 结构，所以 CameraManager 把 SDK 原始指针放在
+        // DeviceInfo 之外的"会话参数"里；见 openNative()。
+        return Status::error(2, "use openNative(MV_CC_DEVICE_INFO*)");
+    }
+
+    // 控制线程调用：拿着枚举得到的 SDK 指针打开（指针只在本次调用内有效，之后深拷贝进注册表）
+    Status HikCamera::openNative(const MV_CC_DEVICE_INFO *info, const CameraSettings &settings)
+    {
+        if (!info)
+            return Status::error(1, "null device info");
+        close();
+
+        impl_->runtime = MvsRuntime::acquire();
+        if (!impl_->runtime)
+            return Status::error(1, "MV_CC_Initialize failed");
 
         impl_->device = std::make_shared<DeviceSession>();
         int nRet = impl_->device->open(info);
         if (nRet != MV_OK)
         {
-            deactivate();
-            return nRet;
+            impl_->device.reset();
+            return Status::error(nRet, "MV_CC_OpenDevice failed");
         }
-        cam_name_ = impl_->device->userDefinedName();
+        descriptor_.model = DeviceList::ModelOf(info);
+        descriptor_.alias = impl_->device->userDefinedName().empty() ? serial_ : impl_->device->userDefinedName();
 
-        // 连续采集模式（关闭触发），否则 StartGrabbing 会失败
-        nRet = impl_->device->setEnumUInt("TriggerMode", 0);
-        if (nRet != MV_OK)
+        // 断线回调：SDK 线程只置标志 + 通知控制线程，不阻塞
+        impl_->disconnected.store(false);
+        std::weak_ptr<DeviceSession> weak = impl_->device;
+        std::string sn = serial_;
+        impl_->device->setExceptionHandler([this, sn](unsigned int msg) {
+            if (msg == MV_EXCEPTION_DEV_DISCONNECT)
+            {
+                impl_->disconnected.store(true, std::memory_order_relaxed);
+                if (impl_->on_disconnect)
+                    impl_->on_disconnect(sn);
+                if (impl_->notify_control)
+                    impl_->notify_control();
+            }
+        });
+
+        // 连续采集 + 应用设置
+        if ((nRet = impl_->device->setEnumUInt("TriggerMode", 0)) != MV_OK)
         {
-#ifndef NDEBUG
-            printf("Set TriggerMode fail! [0x%x]\n", nRet);
-#endif
-            deactivate();
-            return nRet;
+            close();
+            return Status::error(nRet, "TriggerMode off failed");
         }
 
-        uint64_t reported_increment = 0;
-        nRet = impl_->device->getIntValue("DeviceTimestampIncrement", reported_increment);
-        if (nRet != MV_OK)
+        Status st = applyAll(settings);
+        if (!st.ok())
         {
-#ifndef NDEBUG
-            printf("Get DeviceTimestampIncrement fail! [0x%x]\n", nRet);
-#endif
-            deactivate();
-            return nRet;
+            close();
+            return st;
         }
+
+        // 时基：DeviceTimestampIncrement 语义不可信，用 uptime 比值
+        uint64_t reported = 0;
+        if (impl_->device->getIntValue("DeviceTimestampIncrement", reported) != MV_OK)
+            reported = 0;
         double ns_per_tick = 0.0;
-        if (ResolveNsPerTick(impl_->device->nativeHandle(), reported_increment, ns_per_tick) != MV_OK ||
-            ns_per_tick <= 0.0)
+        if (ResolveNsPerTick(impl_->device->nativeHandle(), reported, ns_per_tick) != MV_OK || ns_per_tick <= 0.0)
         {
-#ifndef NDEBUG
-            printf("Resolve timestamp scale fail!\n");
-#endif
-            deactivate();
-            return MV_E_GC_GENERIC;
+            close();
+            return Status::error(1, "resolve ns_per_tick failed");
         }
         impl_->clock->setNsPerTick(ns_per_tick);
-#ifndef NDEBUG
-        printf("DeviceTimestampIncrement = %llu (reported), ns/tick = %.6f\n",
-               static_cast<unsigned long long>(reported_increment), ns_per_tick);
-#endif
 
-        if (calibrateTimestamp() != MV_OK)
+        // 水印（曝光结束时戳）：能开就开，开不了走锁存降级
+        bool wm_on = false;
+        if (impl_->device->setEnumUInt("FrameSpecInfoSelector", 0 /*Timestamp*/) == MV_OK)
+            wm_on = impl_->device->setBool("FrameSpecInfo", true) == MV_OK;
+        if (!wm_on)
         {
-            deactivate();
-            return MV_E_CALLORDER;
+            // 降级：锁存一次拿初始偏移
+            uint64_t unix_ns = 0, ticks = 0;
+            if (impl_->device->latchTimestamp(unix_ns, ticks) == MV_OK)
+                impl_->clock->onLatchSample(unix_ns, impl_->clock->deviceTicksToNs(ticks));
         }
 
-        // 缓冲区池：驱动直接往这里写，帧交付时把所有权转给 MVS 之外的使用方
+        // 缓冲池：节点数 = 槽数 + 消费者数 + 余量，由 Options.buffers 给定
         const uint64_t payload = impl_->device->payloadSize();
-        impl_->pool = PixelPool::create(options.buffers, static_cast<size_t>(payload));
+        impl_->pool = PixelPool::create(options_.buffers, static_cast<size_t>(payload));
         if (!impl_->pool)
         {
-#ifndef NDEBUG
-            printf("Create pixel pool fail (%u x %llu)\n", options.buffers,
-                   static_cast<unsigned long long>(payload));
-#endif
-            deactivate();
-            return MV_E_RESOURCE;
+            close();
+            return Status::error(1, "pixel pool alloc failed");
         }
-
         impl_->registration = RegisteredBuffers::create(impl_->device, impl_->pool);
         if (!impl_->registration)
         {
-#ifndef NDEBUG
-            printf("Register buffers fail\n");
-#endif
-            deactivate();
-            return MV_E_RESOURCE;
+            close();
+            return Status::error(1, "register buffers failed");
         }
-#ifndef NDEBUG
-        printf("  zero-copy: %u buffers x %llu bytes (%.1f MB)\n", options.buffers,
-               static_cast<unsigned long long>(payload),
-               static_cast<double>(options.buffers) * static_cast<double>(payload) / (1024.0 * 1024.0));
-#endif
 
-        // 处理器只捕获所需资源，回调晚于本对象退出时依然安全
-        const auto device = impl_->device;
-        const auto pool = impl_->pool;
-        const auto clock = impl_->clock;
-        const auto sequence = impl_->sequence;
-        const std::string frame_id = cam_name_.empty() ? sn_code_ : cam_name_;
-        pv::FrameSink *const sink_ptr = impl_->sink.get();
+        impl_->applied = settings;
+        return Status::Ok();
+    }
+
+    Status HikCamera::applyAll(const CameraSettings &s)
+    {
+        if (!impl_->active())
+            return Status::error(1, "not open");
+        int nRet = MV_OK;
+        if (s.pixel_format)
+        {
+            unsigned int pf = PixelFormatFromString(*s.pixel_format);
+            if (pf == 0)
+                return Status::error(1, "unknown pixel format: " + *s.pixel_format);
+            if ((nRet = impl_->device->setEnumUInt("PixelFormat", pf)) != MV_OK)
+                return Status::error(nRet, "PixelFormat failed");
+        }
+        if (s.width && s.height)
+        {
+            if ((nRet = impl_->device->setInt("Width", *s.width)) != MV_OK ||
+                (nRet = impl_->device->setInt("Height", *s.height)) != MV_OK)
+                return Status::error(nRet, "Width/Height failed");
+        }
+        if (s.fps)
+        {
+            // AcquisitionFrameRateEnable 必须先开
+            impl_->device->setBool("AcquisitionFrameRateEnable", true);
+            if ((nRet = impl_->device->setFloat("AcquisitionFrameRate", *s.fps)) != MV_OK)
+                return Status::error(nRet, "AcquisitionFrameRate failed");
+        }
+        if (s.exposure_us)
+        {
+            // 自动曝光关闭才能设曝光
+            impl_->device->setEnumUInt("ExposureAuto", 0 /*Off*/);
+            if ((nRet = impl_->device->setFloat("ExposureTime", *s.exposure_us)) != MV_OK)
+                return Status::error(nRet, "ExposureTime failed");
+        }
+        if (s.gain_db)
+        {
+            impl_->device->setEnumUInt("GainAuto", 0);
+            if ((nRet = impl_->device->setFloat("Gain", *s.gain_db)) != MV_OK)
+                return Status::error(nRet, "Gain failed");
+        }
+        return Status::Ok();
+    }
+
+    Status HikCamera::applyLive(const CameraSettings &s)
+    {
+        if (!impl_->active())
+            return Status::error(1, "not open");
+        // 分辨率 / 像素格式不是 live 的：需要 close → open
+        if (s.pixel_format || s.width || s.height)
+            return Status::error(2, "non-live setting requires reopen");
+        Status st = applyAll(s);
+        if (st.ok())
+            impl_->applied = s;
+        return st;
+    }
+
+    Status HikCamera::start(FrameSink &sink)
+    {
+        if (!impl_->active())
+            return Status::error(1, "not open");
+        if (impl_->grabber && impl_->grabber->isGrabbing())
+            return Status::Ok();
+        impl_->sink = &sink;
+
+        if (!impl_->deliver)
+        {
+            impl_->deliver = std::make_shared<DeliverContext>();
+            impl_->deliver->device = impl_->device;
+            impl_->deliver->pool = impl_->pool;
+            impl_->deliver->clock = impl_->clock;
+            impl_->deliver->sequence = impl_->sequence;
+            impl_->deliver->delivered = impl_->delivered;
+            impl_->deliver->dropped = impl_->dropped;
+            impl_->deliver->frame_id = serial_;
+        }
+        const auto ctx = impl_->deliver;
+        FrameSink *const sink_ptr = impl_->sink;
 
         impl_->grabber = std::make_unique<Grabber>();
-        nRet = impl_->grabber->attach(
-            impl_->device,
-            [device, pool, sink_ptr, clock, sequence, frame_id](MV_FRAME_OUT *frame)
-            {
-                DeliverFrame(device, pool, sink_ptr, clock, sequence, frame_id, frame);
-            },
+        const int nRet = impl_->grabber->attach(
+            impl_->device, [ctx, sink_ptr](MV_FRAME_OUT *frame) { DeliverFrame(ctx, sink_ptr, frame); },
             0u); // 缓冲区已注册，不需要 SDK 缓存节点
         if (nRet != MV_OK)
         {
-            deactivate();
-            return nRet;
+            impl_->grabber.reset();
+            return Status::error(nRet, "attach callback failed");
         }
-
-        return MV_OK;
+        const int nStart = impl_->grabber->startGrabbing();
+        if (nStart != MV_OK)
+            return Status::error(nStart, "StartGrabbing failed");
+        impl_->fps_last_ns = pv::platform::unixNowNs();
+        impl_->fps_last_frames = 0;
+        return Status::Ok();
     }
 
-    int HikCamare::start()
+    Status HikCamera::stop()
     {
         if (!impl_->grabber)
-            return MV_E_GC_GENERIC; // 尚未 activate
-        return impl_->grabber->startGrabbing();
+            return Status::Ok();
+        const int nRet = impl_->grabber->stopGrabbing();
+        // 停流后等在途帧归还（管线手里的帧由 CameraManager 先停）
+        if (impl_->device)
+            impl_->device->waitFramesIdle(std::chrono::milliseconds(kFrameDrainTimeoutMs));
+        return nRet == MV_OK ? Status::Ok() : Status::error(nRet, "StopGrabbing failed");
     }
 
-    int HikCamare::stop()
-    {
-        if (!impl_->grabber)
-            return MV_OK;
-        return impl_->grabber->stopGrabbing();
-    }
-
-    int HikCamare::deactivate()
+    void HikCamera::close()
     {
         if (!impl_->device && !impl_->grabber)
-            return MV_OK; // 幂等
-
-        // 1. 停流：关闸门 → 等在途帧归还 → StopGrabbing
+            return;
         if (impl_->grabber)
-            impl_->grabber->detach();
-
-        // 2. 注销注册给驱动的缓冲区（必须早于 CloseDevice）
-        impl_->registration.reset();
-
+            impl_->grabber->detach(); // 停流 + 等回调退出
+        impl_->registration.reset();  // 注销缓冲区（必须早于 CloseDevice）
         if (impl_->device)
         {
-            const bool drained = impl_->device->waitFramesIdle(std::chrono::milliseconds(kFrameDrainTimeoutMs));
-#ifndef NDEBUG
-            if (!drained)
-                printf("Camera %s: %zu frame(s) still held\n", sn_code_.c_str(), impl_->device->framesInFlight());
-#endif
-            // 仍有在途帧时 close() 会拒绝关闭，避免读到已释放的图像缓存
+            impl_->device->waitFramesIdle(std::chrono::milliseconds(kFrameDrainTimeoutMs));
             impl_->device->close();
         }
-
         impl_->grabber.reset();
         impl_->pool.reset();
+        impl_->deliver.reset();
         impl_->device.reset();
-        impl_->sink.reset();
-
-        return MV_OK;
+        impl_->runtime.reset();
+        impl_->sink = nullptr;
     }
 
-    int HikCamare::calibrateTimestamp()
+    void HikCamera::setDisconnectHandler(DisconnectHandler handler)
     {
-        if (!impl_->active())
-            return MV_E_GC_GENERIC;
-
-        uint64_t unix_ns = 0;
-        uint64_t device_ticks = 0;
-        const int nRet = impl_->device->latchTimestamp(unix_ns, device_ticks);
-        if (nRet != MV_OK)
-            return nRet;
-
-        // 与取图回调使用同一套换算：dev_ts_ns = ticks * ns_per_tick，offset = unix - dev_ts_ns。
-        // 注：unix_ns 在锁存命令返回后才读取，因此偏移天然偏晚一个命令往返（本实验测得 0.5~4 ms）。
-        const uint64_t offset_ns = unix_ns - impl_->clock->toUnixNs(device_ticks);
-        impl_->clock->setOffset(offset_ns);
-        return MV_OK;
+        impl_->on_disconnect = std::move(handler);
     }
 
-    bool HikCamare::isGrabbing() const
-    {
-        return impl_->grabber && impl_->grabber->isGrabbing();
-    }
+    ClockInfo HikCamera::clockInfo() const { return impl_->clock->info(); }
 
-    size_t HikCamare::framesInFlight() const
+    CameraStats HikCamera::stats() const
     {
-        return impl_->device ? impl_->device->framesInFlight() : 0;
-    }
-
-    void HikCamare::debug() const
-    {
-        if (!impl_->device || !impl_->device->isOpen())
+        CameraStats s;
+        s.frames = impl_->delivered->load(std::memory_order_relaxed);
+        s.dropped = impl_->dropped->load(std::memory_order_relaxed);
+        if (impl_->device)
         {
-            printf("debug: device is not open\n");
-            return;
+            s.in_flight = impl_->device->framesInFlight();
+            s.peak_in_flight = impl_->device->peakInFlight();
         }
-        if (impl_->device->dumpGenICamXml() != MV_OK)
-            printf("MV_XML_GetGenICamXML fail!\n");
+        const uint64_t now = pv::platform::unixNowNs();
+        if (impl_->fps_last_ns)
+        {
+            const double dt = static_cast<double>(now - impl_->fps_last_ns) * 1e-9;
+            if (dt > 0.5)
+            {
+                const uint64_t frames = s.frames;
+                const double fps = static_cast<double>(frames - impl_->fps_last_frames) / dt;
+                impl_->fps_ema = impl_->fps_ema == 0.0 ? fps : impl_->fps_ema * 0.8 + fps * 0.2;
+                impl_->fps_last_ns = now;
+                impl_->fps_last_frames = frames;
+            }
+        }
+        s.fps = impl_->fps_ema;
+        if (impl_->active())
+        {
+            uint64_t w = 0, h = 0;
+            if (impl_->device->getIntValue("Width", w) == MV_OK && impl_->device->getIntValue("Height", h) == MV_OK)
+            {
+                s.width = static_cast<uint32_t>(w);
+                s.height = static_cast<uint32_t>(h);
+            }
+        }
+        return s;
     }
 
-} // namespace hikcamare
+    bool HikCamera::isOpen() const { return impl_->active(); }
+    bool HikCamera::isStreaming() const { return impl_->grabber && impl_->grabber->isGrabbing(); }
+    void *HikCamera::nativeHandleForProbe() const { return impl_->device ? impl_->device->nativeHandle() : nullptr; }
+
+    unsigned int PixelFormatFromString(const std::string &name)
+    {
+        if (name == "Mono8") return PixelType_Gvsp_Mono8;
+        if (name == "BayerRG8") return PixelType_Gvsp_BayerRG8;
+        if (name == "RGB8") return PixelType_Gvsp_RGB8_Packed;
+        if (name == "BGR8") return PixelType_Gvsp_BGR8_Packed;
+        return 0;
+    }
+
+    void HikCamera::latchClock()
+    {
+        if (!impl_->active() || impl_->clock->info().anchor == 0)
+            return;
+        uint64_t unix_ns = 0, ticks = 0;
+        if (impl_->device->latchTimestamp(unix_ns, ticks) == MV_OK)
+            impl_->clock->onLatchSample(unix_ns, impl_->clock->deviceTicksToNs(ticks));
+    }
+
+    void HikCamera::tickClock() { impl_->clock->tick(pv::platform::unixNowNs()); }
+} // namespace pv::hik

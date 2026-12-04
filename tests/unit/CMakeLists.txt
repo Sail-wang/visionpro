@@ -11,4 +11,8 @@ target_link_libraries(device_registry_test PRIVATE photonvision_discovery)
 pv_add_test(platform_test platform_test.cpp)
 target_link_libraries(platform_test PRIVATE photonvision_platform)
 
+pv_add_test(camera_clock_test camera_clock_test.cpp)
+target_link_libraries(camera_clock_test PRIVATE photonvision_camera)
 
+pv_add_test(camera_manager_test camera_manager_test.cpp)
+target_link_libraries(camera_manager_test PRIVATE photonvision_camera photonvision_discovery)
