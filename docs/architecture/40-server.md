@@ -115,12 +115,14 @@ UI 设备页显示：已配置相机（有 alias） / 发现未配置（只有 s
 | POST | `/cameras/{sn}/actions/reset` | 重置相机状态机 |
 | POST | `/devices/rescan` | 立即枚举 |
 | POST | `/calibration/intrinsics` | `{sn, board: {squares_x, squares_y, size_m, marker_size_m, dict}}` |
-| GET | `/calibration/{job}` | 进度（帧数、分箱热力图、提示） |
-| POST | `/calibration/{job}/cancel` | 取消 |
+| GET | `/calibration/status?sn=` | 进度（帧数、分箱数、提示、camera_info） |
+| POST | `/calibration/cancel` | `{sn}` 取消 |
 | GET | `/slam/state` | 位姿、模式、协方差 |
 | POST | `/slam/actions/reset` / `relocalize` | |
 | POST | `/slam/actions/refine_extrinsics` | 启动外参精修 |
-| GET/PUT | `/slam/map` | 标签地图 |
+| GET | `/slam/map` | 标签地图（转发 `pv/slam/map`） |
+| GET | `/config.yaml` | 配置 YAML 文本 |
+| POST | `/processes/{name}/{start\|stop\|restart}` | 手动管理子进程 |
 | GET | `/events?since=` | 事件环 |
 
 ## 6. 预览：H.264 端到端
@@ -179,6 +181,13 @@ server 用 ffmpeg/libavcodec 解 H.264 → JPEG（仅对请求 `/stream.mjpg` �
 | Zenoh 断开 | HTTP 仍可用；重连后重新拉状态 |
 | core/slam 未启动 | 页面 `not_ready`，配置仍可编辑 |
 | WS 客户端慢 | 丢段不排队（每 sn 一个最新段） |
+
+## 9.1 实现状态（v1）
+
+- 已实现：`ConfigStore`（YAML/JSON 读取、校验、原子写、`.bak`、`history/` 保留 20）、`ZenohBridge`（router 会话、state/pose/discovery 订阅缓存、`pv/server/config/desired` queryable、`pv/ctrl/*` 转发、预览桥按 WS 订阅懒挂载）、`HttpApi`（上表全部端点 + `/ws` 文本帧；二进制预览帧格式见 §6.1）、`ProcessSupervisor`（Windows Job Object / Linux PDEATHSIG，退避重启）。
+- v2 预留：MJPEG 回退、`refine_extrinsics`、WS 鉴权。
+- 配置文件既可是 YAML 也可是 JSON（JSON 是 YAML 子集），统一经 `libs/platform/yaml_json.h` 转 JSON；core 反拉期望状态与读本地文件走同一条解析。
+- 冒烟：server 启动 core → core 反拉配置打开真机 → 120 fps；`PUT /config` 增补 preview 管线 → core 热挂载 h264_qsv 编码器。
 
 ## 10. 前端（参考 PhotonVision）
 

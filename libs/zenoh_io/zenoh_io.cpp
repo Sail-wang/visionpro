@@ -424,7 +424,8 @@ namespace pv::zenoh_io
     // query()
     // ============================================================
     bool query(Session &session, const std::string &key, const std::string &parameters,
-               std::vector<QueryReplyItem> &out, std::chrono::milliseconds timeout, std::string *err)
+               std::vector<QueryReplyItem> &out, std::chrono::milliseconds timeout, std::string *err,
+               const std::vector<uint8_t> *payload)
     {
         out.clear();
         if (!session.raw() || !session.raw()->session)
@@ -441,6 +442,12 @@ namespace pv::zenoh_io
             bool done = false;
             zenoh::Session::GetOptions opts;
             opts.timeout_ms = static_cast<uint64_t>(timeout.count());
+            if (payload)
+            {
+                // Bytes(vector&&) 在 /permissive- 下编译失败（见 C6 记录），用左值拷贝构造
+                std::vector<uint8_t> copy = *payload;
+                opts.payload = zenoh::Bytes(copy);
+            }
             zenoh::ZResult zerr = Z_OK;
             zs->get(
                 ke, parameters,

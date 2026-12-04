@@ -92,10 +92,11 @@ namespace pv::core
 
         // 控制面：query pv/ctrl/core → 投递到控制线程并等待结果（超时 2 s）
         ctrl_queryable_ = std::make_unique<zenoh_io::Queryable>();
-        ControlThread *ctl = control_.get();
         ctrl_queryable_->declare(
             zenoh_, "pv/ctrl/core",
-            [this, ctl](const zenoh_io::QueryRequest &req, zenoh_io::QueryReply &reply) {
+            [this](const zenoh_io::QueryRequest &req, zenoh_io::QueryReply &reply) {
+                // control_ 在 openZenoh() 之后才创建：这里必须每次现取，不能在声明时捕获裸指针
+                ControlThread *ctl = control_.get();
                 nlohmann::json args = nlohmann::json::object();
                 std::string op = req.parameters.empty() ? req.key : req.parameters;
                 try
@@ -263,11 +264,13 @@ namespace pv::core
             try
             {
                 const nlohmann::json j = nlohmann::json::parse(items[0].payload.begin(), items[0].payload.end());
-                if (parseDesiredJson(j, desired_).ok())
+                const Status sp = parseDesiredJson(j, desired_);
+                if (sp.ok())
                 {
                     cacheDesired(desired_);
                     return Status::Ok();
                 }
+                err = sp.message;
             }
             catch (const std::exception &e)
             {

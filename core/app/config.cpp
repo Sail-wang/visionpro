@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include "libs/platform/yaml_json.h"
+
 #include <fstream>
 #include <sstream>
 
@@ -57,7 +59,8 @@ namespace pv::core
     {
         DesiredState d;
         d.revision = j.value("revision", 0ULL);
-        d.version = j.value("version", "1");
+        // version 在文档里是数字（version: 1），也兼容字符串
+        d.version = j.contains("version") ? (j["version"].is_string() ? j["version"].get<std::string>() : j["version"].dump()) : "1";
         if (j.contains("zenoh"))
             d.zenoh = j["zenoh"];
         if (j.contains("slam"))
@@ -85,21 +88,19 @@ namespace pv::core
     {
         try
         {
-            YAML::Node root = YAML::LoadFile(path);
-            YAML::Emitter emit;
-            emit << root;
-            const nlohmann::json j = nlohmann::json::parse(emit.c_str());
+            // 配置文件既可是 YAML 也可是 JSON（JSON 是 YAML 子集）；统一转成 JSON 再解析
+            const nlohmann::json j = platform::yamlToJson(YAML::LoadFile(path));
             return parseDesiredJson(j, out);
         }
         catch (const YAML::Exception &e)
         {
             if (err_detail) *err_detail = e.what();
-            return Status::error(1, "yaml parse failed: " + path);
+            return Status::error(1, "yaml parse failed: " + path + ": " + e.what());
         }
         catch (const std::exception &e)
         {
             if (err_detail) *err_detail = e.what();
-            return Status::error(1, "config parse failed: " + path);
+            return Status::error(1, "config parse failed: " + path + ": " + e.what());
         }
     }
 

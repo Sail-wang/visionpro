@@ -185,7 +185,8 @@ namespace pv::zenoh_io
 
     // 发起查询（阻塞直到收齐或超时）。返回 false 表示超时/无应答。
     bool query(Session &session, const std::string &key, const std::string &parameters,
-               std::vector<QueryReplyItem> &out, std::chrono::milliseconds timeout, std::string *err = nullptr);
+               std::vector<QueryReplyItem> &out, std::chrono::milliseconds timeout, std::string *err = nullptr,
+               const std::vector<uint8_t> *payload = nullptr);
 
     // key 工具：pv/cameras/{sn}/tags
     std::string cameraKey(const std::string &sn, const std::string &leaf);
