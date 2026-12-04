@@ -99,7 +99,7 @@ t_corrected = t_raw * (1 + skew) + offset
 | **Ceres** | 轻量、Windows 友好、自动求导 | 无现成 IMU 预积分与固定滞后，需要自己写滑窗管理 | 备选，若 GTSAM 构建受阻 |
 | 自研最小实现 | 零依赖 | 重复造轮子，精度与鲁棒性风险 | 只做 EKF 降级 |
 
-v1：**GTSAM + `IncrementalFixedLagSmoother`**。若 Windows 构建不可接受，切 Ceres，接口不变（`IBackend`）。
+**v1 已实现：内置误差状态 EKF（`slam/ekf_localizer.{h,cpp}`，`estimator: ekf`）**——IMU 传播（中值积分 + 协方差传播）、tag 位姿测量更新（6 维、马氏距离门控、`clock_valid=false` 时 σ×10）、里程计速度观测、无 IMU 时纯 tag 定位。零第三方依赖（Eigen）。因子图（`estimator: factor_graph`，GTSAM + `IncrementalFixedLagSmoother`）为 v2，接口按 `IEstimator` 隔离；若 Windows 构建不可接受，切 Ceres。
 
 ### 6.2 因子与状态
 
@@ -168,12 +168,12 @@ tags:
 
 | `op` | 参数 | 说明 |
 |---|---|---|
-| `set_config` | 完整 slam 配置 + revision | 主路径 |
-| `reset` | `{pose?, covariance?}` | 重置图 |
-| `relocalize` | `{timeout_ms}` | 忽略先验重新初始化 |
-| `refine_extrinsics` | `{duration_s: 30}` | 收集观测，固定内参只优化外参，结果回传 |
-| `freeze_extrinsics` | `{camera_sn}` | 把当前估计值固定为先验 |
-| `save_map` / `load_map` / `get_map` | `{path?}` | 持久化 |
+| `set_config` | `{config: {...}}` | 替换配置（estimator / tag_map / ekf / extrinsics）；v1 已实现 |
+| `reset` / `relocalize` | `{pose?: {x,y,z,qx,qy,qz,qw}}` | 重置 EKF（v1 两者等价：重置到位姿或单位位姿） |
+| `get_state` / `status` | — | 当前位姿、各计数、队列深度 / 丢弃 |
+| `get_map` / `save_map` / `load_map` | — | 地图 JSON；`save_map` 原子写到配置的 `map_file` |
+| `refine_extrinsics` | `{duration_s: 30}` | 收集观测，固定内参只优化外参，结果回传（**v2**，因子图） |
+| `freeze_extrinsics` | `{camera_sn}` | 把当前估计值固定为先验（**v2**） |
 
 命令在求解线程执行（通过命令队列）。
 

@@ -26,3 +26,8 @@ if(PV_WITH_ZENOH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/zenoh_pub_probe.cpp")
     target_link_libraries(zenoh_pub_probe PRIVATE photonvision_zenoh_io)
     copy_runtime_dlls(zenoh_pub_probe)
 endif()
+
+add_executable(tag_synth_pub tag_synth_pub.cpp)
+pv_target_common(tag_synth_pub)
+target_include_directories(tag_synth_pub PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(tag_synth_pub PRIVATE photonvision_wire photonvision_platform photonvision_zenoh_io)

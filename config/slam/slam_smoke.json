@@ -1,0 +1,6 @@
+{
+  "estimator": "ekf",
+  "tag_map": "config/slam/tags_smoke.yaml",
+  "pose_rate_hz": 50,
+  "extrinsics": { "SYNTH": { "x": 0, "y": 0, "z": 0, "qw": 1 } }
+}

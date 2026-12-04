@@ -20,8 +20,13 @@ int main(int argc, char **argv) {
     if (is_sub) {
         Subscriber sub; std::atomic<int> got{0};
         const std::string subkey = argc > 3 ? argv[3] : "pv/**";
-        const auto st = sub.declare(s, subkey, [&](const std::string &k, const uint8_t *, size_t n) {
-            if (got.fetch_add(1) < 3) printf("got key=%s size=%zu\n", k.c_str(), n);
+        const auto st = sub.declare(s, subkey, [&](const std::string &k, const uint8_t *data, size_t n) {
+            if (got.fetch_add(1) < 3)
+            {
+                printf("got key=%s size=%zu\n", k.c_str(), n);
+                if (k.find("json") != std::string::npos || k.find("state") != std::string::npos)
+                    printf("  payload=%.*s\n", static_cast<int>(n), reinterpret_cast<const char *>(data));
+            }
         });
         printf("sub declare ok=%d msg=%s\n", st.ok(), st.message.c_str());
         for (int i = 0; i < 80; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); if (i % 20 == 0) { printf("got=%d peers=%zu\n", got.load(), s.peerCount()); fflush(stdout); } }

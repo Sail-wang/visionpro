@@ -1,0 +1,5 @@
+version: 1
+coordinate_system: field
+tags:
+  - { id: 0, family: tag36h11, size_m: 0.1651, x: 0.0, y: 0.0, z: 0.0, roll: 0, pitch: 0, yaw: 0 }
+  - { id: 1, family: tag36h11, size_m: 0.1651, x: 2.0, y: 0.0, z: 0.0, roll: 0, pitch: 0, yaw: 0 }

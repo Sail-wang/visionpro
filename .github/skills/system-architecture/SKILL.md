@@ -309,7 +309,8 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 | 17 | 2026-12-04 | 外参归 SLAM 在线优化；Calib 管线只管内参（ChArUco） | 相机管线只对相机负责；设计外参 + 在线微调省掉同步抓帧 | 已定 |
 | 18 | 2026-12-04 | 热路径 Zenoh 载荷为裸字节；JSON/YAML 仅控制面与前端 | 同一份 IDL，字段键是纯开销 | 已定 |
 | 19 | 2026-12-04 | 时间域：PTP 域 0，表示统一 Unix ns，TAI↔UTC 只在驱动边界换算 | 多机协同 + 相机锁存对齐的是 `system_clock` | 已定 |
-| 20 | 2026-12-04 | SLAM v1 用因子图最小实现或封装库（GTSAM/Ceres），EKF 作为无 IMU 时的降级 | 用户倾向因子图；多机多传感器下因子图扩展性更好 | 已定 |
+| 20 | 2026-12-04 | SLAM v1 用因子图最小实现或封装库（GTSAM/Ceres），EKF 作为无 IMU 时的降级 | 用户倾向因子图；多机多传感器下因子图扩展性更好 | 已定（v1 范围由 #29 修订） |
+| 29 | 2026-12-04 | SLAM v1 先落地**内置误差状态 EKF**（零依赖：IMU 传播 + tag 位姿更新 + 里程计速度观测），因子图（GTSAM）作为 v2 可选后端 | 用户决定渐进式实现；EKF 已端到端跑通 tags→pose，先交付可用链路 | 已定 |
 | 21 | 2026-12-04 | Windows 上的 PTP 客户端方案（Intel 网卡 PTP / Meinberg / 其他） | 多机协同一半机器是 Windows；原生支持有限 | **待验证** |
 | 22 | 2026-12-04 | server 默认 bind `0.0.0.0:8080`、无 token；Zenoh router 模式 | 用户决定；局域网部署，与 PhotonVision 行为一致 | 已定 |
 | 23 | 2026-12-04 | 热路径用手写 POD（`libs/wire`），fastddsgen 生成 struct 只作字段参考、ROS2 桥接时才需要 | 生成的 struct 含 `std::string/vector`，不可 `memcpy`、不可 `static_assert` | 已定 |

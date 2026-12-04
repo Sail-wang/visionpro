@@ -25,3 +25,6 @@ target_link_libraries(apriltag_pipeline_test PRIVATE photonvision_pipeline_april
 
 pv_add_test(calibration_pipeline_test calibration_pipeline_test.cpp)
 target_link_libraries(calibration_pipeline_test PRIVATE photonvision_pipeline_calibration photonvision_pipeline_preview)
+
+pv_add_test(slam_test slam_test.cpp)
+target_link_libraries(slam_test PRIVATE photonvision_slam_lib)
