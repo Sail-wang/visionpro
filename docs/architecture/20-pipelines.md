@@ -298,6 +298,7 @@ Unloaded ──calib_start──► Warmup(丢弃 10 帧) ──► Capturing �
 | **位置分箱**：板中心在画面 3×3 网格，每箱最多 4 张 | 是 | 覆盖边缘 |
 
 - 最多 40 张；最少 12 张（棋盘）/ 15 张（ChArUco）才允许求解。
+- **自动求解触发**：达到上限，或已收 ≥ 最少张数且覆盖度（姿态箱 + 位置箱已填数）≥ `stall_bins`（默认 12）后连续 `stall_s`（默认 2 s）没有新样本。
 - 只保存**角点坐标**（`std::vector<cv::Point2f>` + 对应 3D 点），不保存图像。
 - 进度上报（JSON 到 server）：`{"frames": 23, "pose_bins": "12/25 filled", "pos_bins": "7/9", "missing": ["tilt<-30,yaw>30", "top-left"]}`——前端据此画热力图，告诉用户"把板移到左上角、倾斜一些"。
 
@@ -305,11 +306,11 @@ Unloaded ──calib_start──► Warmup(丢弃 10 帧) ──► Capturing �
 
 | 后端 | 说明 | 选择 |
 |---|---|---|
-| `cv::calibrateCamera` + `CV_ITERATIVE` / `CV_ELLIPSOIDAL_K` | OpenCV，快 | 默认 |
+| `cv::calibrateCamera`（`pinhole_radtan`：k1,k2,p1,p2，`CALIB_FIX_K3`） | OpenCV，快 | 默认（v1，`solver: opencv_pinhole_radtan`） |
 | **`basalt` / `Kalibr` 风格**（Ceres，全逆向投影模型） | 精度更高，支持 pinhole-radtan / fov / ds | 可选，v2 |
 | `anipose` / `libcbdetect` | 不适用 | — |
 
-v1 用 OpenCV（`CV_ELLIPSOIDAL_K` 对广角镜头更稳），输出 RMS 重投影；RMS > 阈值（默认 0.5 px）→ 回 `Capturing` 并提示。v2 接 Ceres 后端做全逆向投影（接口 `ICalibSolver` 隔离）。
+v1 用 OpenCV（`pinhole_radtan` + `CALIB_FIX_K3`），输出 RMS 重投影；RMS > 阈值（默认 0.5 px）→ 回 `Capturing` 并提示。v2 接 Ceres 后端做全逆向投影（接口 `ICalibSolver` 隔离）。
 
 **多模型选择**：对同一组数据同时拟合 `pinhole-radtan(k1,k2,p1,p2)` 与 `pinhole-fov`，比较验证集重投影，自动选更好的，并在结果里记录所选模型。
 
@@ -325,12 +326,13 @@ camera_info:
   dist: [k1, k2, p1, p2]
   rms_reprojection_px: 0.21
   samples: 36
-  solver: opencv_ellipsoidal_k
+  solver: opencv_pinhole_radtan
 ```
 
 - 通过 `calib_start` 的 query 响应返回 server（**server 写配置，core 不写**）。
 - core 收到 server 回填的 CameraInfo 后，原子替换 `PipelineContext.intrinsics`，AprilTag 管线下一帧即用新内参。
 - 重发 `pv/cameras/{sn}/info`。
+- **控制命令**（`pv/ctrl/core` query，`{sn, pipeline?: "calib"}`）：`calib_start` → Warmup；`calib_cancel` → Idle；三者都返回当前状态 JSON（`state / frames / min_frames / max_frames / pose_bins / pos_bins / rms_px / message / camera_info`）。管线需先出现在 desired 里（`type: calibration`），未挂载时命令返回失败。
 
 ### 4.6 标定画面走 Preview 话题
 

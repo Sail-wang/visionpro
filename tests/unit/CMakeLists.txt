@@ -22,3 +22,6 @@ target_link_libraries(zenoh_io_test PRIVATE photonvision_zenoh_io)
 
 pv_add_test(apriltag_pipeline_test apriltag_pipeline_test.cpp)
 target_link_libraries(apriltag_pipeline_test PRIVATE photonvision_pipeline_apriltag)
+
+pv_add_test(calibration_pipeline_test calibration_pipeline_test.cpp)
+target_link_libraries(calibration_pipeline_test PRIVATE photonvision_pipeline_calibration photonvision_pipeline_preview)

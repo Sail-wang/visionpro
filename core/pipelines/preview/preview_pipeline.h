@@ -41,6 +41,12 @@ namespace pv::core
 
         // 标定管线调用：注入叠加层（BGRA，尺寸 = preview 目标尺寸；空 = 清除）
         void injectOverlay(const std::vector<uint8_t> &bgra, int w, int h);
+        // 标定管线需要知道叠加层的目标尺寸（configure 后有效；未配置返回 0×0）
+        void dstSize(int &w, int &h) const
+        {
+            w = dst_w_;
+            h = dst_h_;
+        }
 
     private:
         void checkLazyUnload();

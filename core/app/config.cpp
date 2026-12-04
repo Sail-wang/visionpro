@@ -217,6 +217,7 @@ namespace pv::core
             else if (a == "--sn") o.sns.push_back(next());
             else if (a == "--preview") o.with_preview = true;
             else if (a == "--tags") o.with_tags = true;
+        else if (a == "--calib") o.with_calib = true;
         }
         return o;
     }

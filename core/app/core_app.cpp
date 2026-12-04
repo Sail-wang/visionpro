@@ -19,6 +19,7 @@
 #endif
 
 #include "core/pipelines/apriltag/apriltag_pipeline.h"
+#include "core/pipelines/calibration/calibration_pipeline.h"
 #include "core/pipelines/preview/preview_pipeline.h"
 #include "libs/platform/device_watcher.h"
 #include "libs/platform/platform.h"
@@ -242,6 +243,13 @@ namespace pv::core
                     pd.name = "tags";
                     c.pipelines.push_back(std::move(pd));
                 }
+                if (opt_.with_calib)
+                {
+                    PipelineDesired pd;
+                    pd.type = "calibration";
+                    pd.name = "calib";
+                    c.pipelines.push_back(std::move(pd));
+                }
                 d.cameras.push_back(std::move(c));
             }
             desired_ = std::move(d);
@@ -300,6 +308,13 @@ namespace pv::core
                     PipelineDesired pd;
                     pd.type = "apriltag";
                     pd.name = "tags";
+                    c.pipelines.push_back(std::move(pd));
+                }
+                if (opt_.with_calib)
+                {
+                    PipelineDesired pd;
+                    pd.type = "calibration";
+                    pd.name = "calib";
                     c.pipelines.push_back(std::move(pd));
                 }
                 d.cameras.push_back(std::move(c));
@@ -463,6 +478,49 @@ namespace pv::core
             publishState(true);
             return CommandResult::Ok(desired_.revision);
         }
+        // ---- 标定控制（20-pipelines.md §4）：管线名默认 "calib"，可通过 args.pipeline 指定 ----
+        if (op == "calib_start" || op == "calib_cancel" || op == "calib_status")
+        {
+            const std::string sn = args.value<std::string>("sn", "");
+            const std::string pname = args.value<std::string>("pipeline", "calib");
+            if (sn.empty())
+                return CommandResult::Fail("missing sn", desired_.revision);
+            auto inst = cameras_->pipelineInstance(sn, pname);
+            auto calib = std::dynamic_pointer_cast<CalibrationPipeline>(inst);
+            if (!calib)
+                return CommandResult::Fail("calibration pipeline not running for " + sn, desired_.revision);
+            // 标定画面走 preview：把当前 preview 实例（若有）交给标定管线做叠加层
+            if (auto pv = std::dynamic_pointer_cast<PreviewPipeline>(cameras_->pipelineInstance(sn, "preview")))
+            {
+                int w = 0, h = 0;
+                pv->dstSize(w, h);
+                calib->setPreview(pv, w, h);
+            }
+            if (op == "calib_start")
+            {
+                const Status st = calib->start();
+                if (!st.ok())
+                    return CommandResult::Fail(st.message, desired_.revision);
+            }
+            else if (op == "calib_cancel")
+                calib->cancel();
+            CommandResult r = CommandResult::Ok(desired_.revision);
+            nlohmann::json j;
+            const CalibStatus s = calib->status();
+            j["state"] = toString(s.state);
+            j["frames"] = s.frames;
+            j["min_frames"] = s.min_frames;
+            j["max_frames"] = s.max_frames;
+            j["pose_bins"] = s.pose_bins;
+            j["pos_bins"] = s.pos_bins;
+            j["rms_px"] = s.rms_px;
+            if (!s.message.empty())
+                j["message"] = s.message;
+            if (!s.camera_info.is_null())
+                j["camera_info"] = s.camera_info;
+            r.extra = std::move(j);
+            return r;
+        }
         return CommandResult::Fail("unknown op: " + op, desired_.revision);
     }
 
@@ -563,6 +621,7 @@ namespace pv::core
 
         registerPreviewPipeline(); // 内建管线显式注册（静态库不会被裁掉）；必须在 applyDesired 之前
         registerAprilTagPipeline();
+        registerCalibrationPipeline();
 
         if (openZenoh().ok() && openCameras().ok())
         {

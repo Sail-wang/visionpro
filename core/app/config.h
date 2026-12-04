@@ -69,6 +69,7 @@ namespace pv::core
         std::vector<std::string> sns;   // --sn：只开指定相机（standalone 冒烟）
         bool with_preview = false;      // --preview：standalone 冒烟时挂 preview 管线
         bool with_tags = false;         // --tags：冒烟时挂 apriltag 管线
+        bool with_calib = false;        // --calib：冒烟时挂 calibration 管线
     };
 
     CoreOptions parseCoreOptions(int argc, char **argv);
