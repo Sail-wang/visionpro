@@ -255,6 +255,13 @@ namespace pv::core
         }
     }
 
+    void CameraManager::clockTick(uint64_t now_ns)
+    {
+        for (auto &[sn, rt] : runtimes_)
+            if (rt->camera && rt->camera->isOpen())
+                rt->camera->onClockTick(now_ns);
+    }
+
     void CameraManager::shutdown()
     {
         for (auto &[sn, rt] : runtimes_)

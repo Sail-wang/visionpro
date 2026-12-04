@@ -1247,12 +1247,26 @@ namespace pv::hik
         return 0;
     }
 
+    void HikCamera::onClockTick(uint64_t now_ns)
+    {
+        impl_->clock->tick(now_ns);
+        latchClock();
+    }
+
     void HikCamera::latchClock()
     {
-        if (!impl_->active() || impl_->clock->info().anchor == 0)
+        if (!impl_->active())
+            return;
+        // 水印路径有效（anchor==0 且窗口已有样本）时不混入锁存样本；
+        // 水印被拒（anchor==2）时用锁存兜底，并把 anchor 标为 1。
+        if (impl_->clock->info().anchor == 0 && impl_->clock->info().window_frames > 0)
             return;
         uint64_t unix_ns = 0, ticks = 0;
-        if (impl_->device->latchTimestamp(unix_ns, ticks) == MV_OK)
+        const int nRet = impl_->device->latchTimestamp(unix_ns, ticks);
+#ifndef NDEBUG
+        printf("[hik] latch ret=0x%x ticks=%llu\n", nRet, (unsigned long long)ticks);
+#endif
+        if (nRet == MV_OK)
             impl_->clock->onLatchSample(unix_ns, impl_->clock->deviceTicksToNs(ticks));
     }
 

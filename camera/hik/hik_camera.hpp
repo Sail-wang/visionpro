@@ -200,6 +200,7 @@ namespace pv::hik
         void setDisconnectHandler(DisconnectHandler handler) override;
         ClockInfo clockInfo() const override;
         CameraStats stats() const override;
+        void onClockTick(uint64_t now_ns) override;
         bool isOpen() const override;
         bool isStreaming() const override;
 

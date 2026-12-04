@@ -96,6 +96,9 @@ namespace pv::core
         // 周期 tick（控制线程，建议 200 ms）：处理断线队列、重连子状态、看门狗、遥测
         void tick(uint64_t now_ns);
 
+        // 时钟线程每秒调用：对每台打开的相机推进时钟（漂移拟合 / 锁存降级）
+        void clockTick(uint64_t now_ns);
+
         // 用户命令：Faulted → Opening，重置退避
         void resetCamera(const std::string &sn);
 

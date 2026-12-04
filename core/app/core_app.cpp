@@ -1,0 +1,497 @@
+#include "core_app.h"
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "libs/platform/device_watcher.h"
+#include "libs/platform/platform.h"
+
+namespace pv::core
+{
+    namespace
+    {
+        std::atomic<bool> g_shutdown{false};
+        void onSignal(int) { g_shutdown.store(true); }
+
+        std::string hostId()
+        {
+            char buf[256] = {};
+#ifdef _WIN32
+            DWORD n = sizeof(buf);
+            GetComputerNameA(buf, &n);
+            return std::string(buf, n);
+#else
+            gethostname(buf, sizeof(buf));
+            return std::string(buf);
+#endif
+        }
+    } // namespace
+
+    CoreApp::CoreApp(CoreOptions options) : opt_(std::move(options)) { start_ns_ = platform::unixNowNs(); }
+    CoreApp::~CoreApp() = default;
+
+    // ============================================================
+    // Zenoh
+    // ============================================================
+    Status CoreApp::openZenoh()
+    {
+        if (opt_.standalone)
+        {
+            zenoh_state_ = "standalone";
+            standalone_ = true;
+            return Status::Ok();
+        }
+        zenoh_io::SessionConfig cfg;
+        cfg.mode = opt_.mode;
+        cfg.listen = opt_.listen;
+        if (!opt_.connect.empty())
+            cfg.connect = {opt_.connect};
+        cfg.multicast_scouting = !opt_.no_scouting;
+        cfg.name = "photonvision-core";
+
+        Status st;
+        for (int attempt = 1; attempt <= 3; ++attempt)
+        {
+            st = zenoh_.open(cfg);
+            if (st.ok())
+                break;
+            std::cerr << "[core] zenoh open attempt " << attempt << " failed: " << st.message << std::endl;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300 * attempt));
+        }
+        if (!st.ok())
+        {
+            zenoh_state_ = "standalone";
+            std::cerr << "[core] zenoh unavailable, running standalone" << std::endl;
+            standalone_ = true;
+            return Status::Ok();
+        }
+        zenoh_state_ = "connected";
+
+        state_pub_ = std::make_unique<zenoh_io::Publisher>();
+        discovery_pub_ = std::make_unique<zenoh_io::Publisher>();
+        state_pub_->declare(zenoh_, "pv/state/core", zenoh_io::Qos::DataDrop);
+        discovery_pub_->declare(zenoh_, "pv/discovery", zenoh_io::Qos::DataDrop);
+
+        // 控制面：query pv/ctrl/core → 投递到控制线程并等待结果（超时 2 s）
+        ctrl_queryable_ = std::make_unique<zenoh_io::Queryable>();
+        ControlThread *ctl = control_.get();
+        ctrl_queryable_->declare(
+            zenoh_, "pv/ctrl/core",
+            [this, ctl](const zenoh_io::QueryRequest &req, zenoh_io::QueryReply &reply) {
+                nlohmann::json args = nlohmann::json::object();
+                std::string op = req.parameters.empty() ? req.key : req.parameters;
+                try
+                {
+                    if (!req.payload.empty())
+                    {
+                        auto j = nlohmann::json::parse(req.payload.begin(), req.payload.end());
+                        op = j.value<std::string>("op", op);
+                        if (j.contains("args"))
+                            args = j["args"];
+                        else if (j.is_object())
+                            args = j;
+                    }
+                    else if (req.parameters.find("op=") == 0)
+                    {
+                        op = req.parameters.substr(3);
+                    }
+                }
+                catch (...)
+                {
+                }
+                if (!ctl)
+                {
+                    reply.replyError("control thread not ready");
+                    return;
+                }
+                std::promise<CommandResult> pr;
+                auto fut = pr.get_future();
+                ctl->post(Command{op, args, [&pr](CommandResult r) { pr.set_value(std::move(r)); }});
+                if (fut.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+                {
+                    reply.replyError("control busy");
+                    return;
+                }
+                CommandResult r = fut.get();
+                nlohmann::json out = {{"ok", r.ok}, {"revision", r.revision}};
+                if (!r.error.empty())
+                    out["error"] = r.error;
+                if (!r.extra.is_null())
+                    out.merge_patch(r.extra);
+                reply.replyJson(req.key, out.dump());
+            });
+        return Status::Ok();
+    }
+
+    // ============================================================
+    // 相机
+    // ============================================================
+    std::vector<DeviceInfo> CoreApp::enumerate()
+    {
+        if (!driver_.available() || !driver_.enumerate)
+            return {};
+        return driver_.enumerate(driver_.runtime, platform::unixNowNs());
+    }
+
+    Status CoreApp::openCameras()
+    {
+        Status st;
+        driver_ = loadDriverBackend("hik", &st);
+        if (!driver_.available())
+        {
+            std::cerr << "[core] camera driver unavailable: " << st.message << " (will run without cameras)" << std::endl;
+            driver_ = DriverBackend{};
+        }
+        CameraManagerConfig cfg;
+        cameras_ = std::make_unique<CameraManager>(registry_, nullptr, cfg);
+        if (driver_.available())
+        {
+            cameras_ = std::make_unique<CameraManager>(registry_, driver_.factory, cfg);
+            cameras_->setNativeOpener(driver_.native_opener);
+        }
+        // 首次枚举（失败不致命）
+        const std::vector<DeviceInfo> present = enumerate();
+        const auto events = registry_.update(present, platform::unixNowNs());
+        publishDiscovery(events);
+        return Status::Ok();
+    }
+
+    void CoreApp::cacheDesired(const DesiredState &d) const
+    {
+        try
+        {
+            std::filesystem::create_directories(opt_.cache_dir);
+            const std::string tmp = opt_.cache_dir + "/last_desired.tmp";
+            const std::string dst = opt_.cache_dir + "/last_desired.json";
+            std::ofstream(tmp) << desiredToJson(d).dump(2);
+            std::filesystem::rename(tmp, dst);
+        }
+        catch (...)
+        {
+        }
+    }
+
+    bool CoreApp::loadCachedDesired(DesiredState &d) const
+    {
+        try
+        {
+            std::ifstream in(opt_.cache_dir + "/last_desired.json");
+            if (!in)
+                return false;
+            nlohmann::json j;
+            in >> j;
+            return parseDesiredJson(j, d).ok();
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    Status CoreApp::pullDesired()
+    {
+        if (standalone_)
+        {
+            // standalone：没有后端；用本地缓存或配置文件
+            if (loadCachedDesired(desired_))
+                return Status::Ok();
+            if (!opt_.config_path.empty())
+                return loadDesiredFromYaml(opt_.config_path, desired_);
+            // 都没有：从命令行 --sn 构造最小 desired
+            DesiredState d;
+            for (const auto &sn : opt_.sns)
+            {
+                CameraConfig c;
+                c.camera.serial = sn;
+                c.camera.alias = sn;
+                CameraSettings s;
+                s.pixel_format = "Mono8";
+                s.width = 1440;
+                s.height = 1080;
+                s.fps = 120;
+                s.exposure_us = 4000;
+                c.camera.settings = s;
+                d.cameras.push_back(std::move(c));
+            }
+            desired_ = std::move(d);
+            return Status::Ok();
+        }
+        std::vector<zenoh_io::QueryReplyItem> items;
+        std::string err;
+        if (zenoh_io::query(zenoh_, "pv/server/config/desired", "", items, std::chrono::seconds(2), &err) &&
+            !items.empty())
+        {
+            try
+            {
+                const nlohmann::json j = nlohmann::json::parse(items[0].payload.begin(), items[0].payload.end());
+                if (parseDesiredJson(j, desired_).ok())
+                {
+                    cacheDesired(desired_);
+                    return Status::Ok();
+                }
+            }
+            catch (const std::exception &e)
+            {
+                err = e.what();
+            }
+        }
+        std::cerr << "[core] desired pull failed (" << err << "), using cache" << std::endl;
+        if (loadCachedDesired(desired_))
+            return Status::Ok();
+        return Status::error(1, "no desired state available");
+    }
+
+    // ============================================================
+    // 控制线程
+    // ============================================================
+    void CoreApp::applyDesired(const DesiredState &d)
+    {
+        std::vector<CameraDesired> cams;
+        for (const auto &c : d.cameras)
+        {
+            CameraDesired cd = c.camera;
+            cd.hub_slots = opt_.hub_slots;
+            cd.buffers = opt_.buffers;
+            cams.push_back(std::move(cd));
+        }
+        if (!standalone_ && !opt_.sns.empty())
+        {
+            // 冒烟模式：只开 --sn 指定的相机
+            std::vector<CameraDesired> filtered;
+            for (auto &c : cams)
+                if (std::find(opt_.sns.begin(), opt_.sns.end(), c.serial) != opt_.sns.end())
+                    filtered.push_back(std::move(c));
+            cams = std::move(filtered);
+        }
+        cameras_->setDesired(std::move(cams));
+    }
+
+    CommandResult CoreApp::onCommand(const std::string &op, const nlohmann::json &args)
+    {
+        if (op == "#tick")
+        {
+            onTick();
+            return CommandResult::Ok(desired_.revision);
+        }
+        if (op == "#tick_error")
+            return CommandResult::Ok(desired_.revision);
+        if (op == "set_desired")
+        {
+            const uint64_t rev = args.value<uint64_t>("revision", 0ULL);
+            if (rev && rev < desired_.revision)
+                return CommandResult::Fail("revision older than current", desired_.revision);
+            DesiredState d;
+            if (args.contains("desired"))
+            {
+                Status st = parseDesiredJson(args["desired"], d);
+                if (!st.ok())
+                    return CommandResult::Fail(st.message, desired_.revision);
+            }
+            else
+            {
+                Status st = parseDesiredJson(args, d);
+                if (!st.ok())
+                    return CommandResult::Fail(st.message, desired_.revision);
+            }
+            desired_ = std::move(d);
+            cacheDesired(desired_);
+            applyDesired(desired_);
+            publishState(true);
+            return CommandResult::Ok(desired_.revision);
+        }
+        if (op == "reload")
+        {
+            Status st = pullDesired();
+            if (!st.ok())
+                return CommandResult::Fail(st.message, desired_.revision);
+            applyDesired(desired_);
+            publishState(true);
+            return CommandResult::Ok(desired_.revision);
+        }
+        if (op == "reset_camera")
+        {
+            const std::string sn = args.value<std::string>("sn", "");
+            if (sn.empty())
+                return CommandResult::Fail("missing sn", desired_.revision);
+            cameras_->resetCamera(sn);
+            return CommandResult::Ok(desired_.revision);
+        }
+        if (op == "rescan")
+        {
+            const std::vector<DeviceInfo> present = enumerate();
+            const auto events = registry_.update(present, platform::unixNowNs());
+            publishDiscovery(events);
+            cameras_->notifyDiscovery();
+            onTick();
+            publishState(true);
+            return CommandResult::Ok(desired_.revision);
+        }
+        return CommandResult::Fail("unknown op: " + op, desired_.revision);
+    }
+
+    void CoreApp::onTick()
+    {
+        const uint64_t now = platform::unixNowNs();
+        cameras_->tick(now);
+        publishState(false);
+    }
+
+    void CoreApp::publishState(bool force)
+    {
+        const uint64_t now = platform::unixNowNs();
+        if (!force && now - last_state_ns_.load() < 500000000ULL) // 2 Hz 上限
+            return;
+        last_state_ns_.store(now);
+
+        TelemetryInput in;
+        in.revision = desired_.revision;
+        in.zenoh_state = zenoh_state_;
+        in.devices = registry_.all();
+        const auto snap = cameras_ ? cameras_->snapshot() : std::vector<CameraRuntimeStats>{};
+        in.cameras = snap;
+        for (const auto &c : desired_.cameras)
+            in.camera_sns.push_back(c.camera.serial);
+        if (ptp_)
+            in.ptp = ptp_->read();
+        in.start_unix_ns = start_ns_;
+        in.host_id = host_id_;
+
+        const auto alerts = telemetry_.checkHealth(in, now);
+        for (const auto &a : alerts)
+            telemetry_.events().pushRateLimited(a, "warn", "health", "core", a, now);
+
+        const nlohmann::json j = telemetry_.snapshot(in, now);
+        if (state_pub_)
+            state_pub_->putString(j.dump());
+    }
+
+    void CoreApp::publishDiscovery(const std::vector<DiscoveryEvent> &events)
+    {
+        if (!discovery_pub_)
+            return;
+        for (const auto &e : events)
+        {
+            nlohmann::json j;
+            j["event"] = e.kind == DiscoveryKind::Added ? "added" : (e.kind == DiscoveryKind::Removed ? "removed" : "reconnected");
+            j["sn"] = e.info.serial;
+            j["vendor"] = e.info.vendor;
+            j["model"] = e.info.model;
+            j["transport"] = e.info.transport;
+            j["name_alias"] = e.info.user_defined_name;
+            j["host_id"] = host_id_;
+            discovery_pub_->putString(j.dump());
+        }
+    }
+
+    // ============================================================
+    // 主循环
+    // ============================================================
+    int CoreApp::run()
+    {
+        host_id_ = hostId();
+        telemetry_.setHostId(host_id_);
+        telemetry_.setStarted(start_ns_);
+        ptp_ = makePtpMonitor();
+
+        std::signal(SIGINT, onSignal);
+        std::signal(SIGTERM, onSignal);
+
+        if (openZenoh().ok() && openCameras().ok())
+        {
+            const Status pd = pullDesired();
+            if (!pd.ok())
+                std::cerr << "[core] " << pd.message << std::endl;
+            applyDesired(desired_);
+        }
+
+        control_ = std::make_unique<ControlThread>(
+            [this](const std::string &op, const nlohmann::json &args) { return onCommand(op, args); });
+        control_->setTickInterval(std::chrono::milliseconds(200));
+        control_->start();
+
+        // 发现监听：平台事件 → 只投递"触发枚举"
+        watcher_ = platform::makeDeviceWatcher("auto", std::chrono::milliseconds(500));
+        if (watcher_)
+        {
+            ControlThread *ctl = control_.get();
+            watcher_->start([this, ctl](platform::DeviceEvent ev) {
+                if (ev == platform::DeviceEvent::Query)
+                    ctl->requestTick();
+                else
+                    ctl->post(Command{"rescan", nlohmann::json::object(), nullptr});
+            });
+        }
+
+        // 时钟线程：每秒对全部相机推进时钟（CameraClock §7：锁存错开、漂移拟合）
+        clock_thread_ = std::thread([this] {
+            platform::setThreadName("pv-core:clock");
+            while (running_.load() && !g_shutdown.load())
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                if (cameras_)
+                    cameras_->clockTick(platform::unixNowNs());
+            }
+        });
+
+        running_.store(true);
+        std::cout << "[core] running: zenoh=" << zenoh_state_ << " cameras=" << desired_.cameras.size()
+                  << " driver=" << (driver_.available() ? driver_.vendor : "none") << " ptp=" << ptp_->backend()
+                  << std::endl;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        while (running_.load() && !g_shutdown.load())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (opt_.seconds > 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= opt_.seconds)
+                break;
+        }
+
+        // 冒烟诊断：退出前打印一次最终状态（standalone 下没有 Zenoh 可订阅）
+        if (opt_.seconds > 0 || standalone_)
+        {
+            TelemetryInput in;
+            in.revision = desired_.revision;
+            in.zenoh_state = zenoh_state_;
+            in.devices = registry_.all();
+            in.cameras = cameras_ ? cameras_->snapshot() : std::vector<CameraRuntimeStats>{};
+            for (const auto &c : desired_.cameras)
+                in.camera_sns.push_back(c.camera.serial);
+            in.start_unix_ns = start_ns_;
+            in.host_id = host_id_;
+            std::cout << "[core] final state: " << telemetry_.snapshot(in, platform::unixNowNs()).dump() << std::endl;
+        }
+        std::cout << "[core] shutting down" << std::endl;
+        running_.store(false);
+        if (clock_thread_.joinable())
+            clock_thread_.join();
+        if (watcher_)
+            watcher_->stop();
+        if (control_)
+            control_->stop(); // 停控制（不再改状态）
+        if (ctrl_queryable_)
+            ctrl_queryable_->undeclare();
+        if (cameras_)
+            cameras_->shutdown(); // 停取流（等在途帧归还）→ 关设备
+        state_pub_.reset();
+        discovery_pub_.reset();
+        zenoh_.close();
+        driver_.runtime.reset();
+        return 0;
+    }
+} // namespace pv::core

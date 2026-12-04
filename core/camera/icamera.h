@@ -123,6 +123,8 @@ namespace pv::core
 
         virtual ClockInfo clockInfo() const = 0;
         virtual CameraStats stats() const = 0;
+        // 时钟线程每秒调用：水印路径做漂移拟合；锁存降级路径采一个样本（no-op for drivers without a clock）
+        virtual void onClockTick(uint64_t /*now_ns*/) {}
         virtual bool isOpen() const = 0;
         virtual bool isStreaming() const = 0;
     };
