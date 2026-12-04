@@ -131,7 +131,7 @@ public:
 std::unique_ptr<IVideoEncoder> MakeEncoder(const std::vector<std::string>& preferred);
 ```
 
-实现 `FfmpegEncoder`（libavcodec，按 `preferred` 顺序尝试 `avcodec_find_encoder_by_name`），首选顺序由配置给：x86 默认 `["h264_qsv","h264_mf","libx264"]`，ARM 默认 `["h264_rkmpp","libx264"]`。本机 ffmpeg 8.0.1（WinGet）已验证含 `h264_qsv / h264_mf / h264_nvenc / libx264`。
+实现 `FfmpegEncoder`（libavcodec，按 `preferred` 顺序尝试 `avcodec_find_encoder_by_name`），首选顺序由配置给：x86 默认 `["h264_qsv","h264_mf","libx264"]`，ARM 默认 `["h264_rkmpp","libx264"]`。`vcpkg.json` 已声明 `ffmpeg`（features: `qsv`, `x264`, `gpl`），`libs/video` 直接链 vcpkg 的 libavcodec；本机 ffmpeg 8.0.1（WinGet）仅用于命令行验证编码器存在（含 `h264_qsv / h264_mf / h264_nvenc / libx264`）。
 
 **像素格式**：QSV 要求 NV12；Bayer → `cvtColor` 到 BGR → 缩放 → `cvtColor` 到 YUV420P/NV12，三步都在管线线程。若实测色彩转换成为瓶颈，加一步"直接 Bayer → YUV"的 OpenCV 路径（`cvtColor(BayerRG2YUV_I420)` 存在）。
 
@@ -195,9 +195,9 @@ Frame(只读)
 ### 3.3 位姿与协方差
 
 - 角点顺序固定 TL→TR→BR→BL，3D 模型点 `(±s/2, ±s/2, 0)`，`s = tag_size_m`。
-- `solvePnPGeneric` + `SOLVEPNP_IPPE_SQUARE`；多解取重投影最小。
+- 位姿解算：官方库的正交迭代 **10 次**（实测 0.19 ms/标签，与 50 次迭代结果等价）；OpenCV 备选 `SOLVEPNP_IPPE_SQUARE`（0.11 ms）。多解取重投影最小，并**用 `err2/err1 > 0.2` 丢弃平面二义性解**。
 - 协方差：`Σ = σ_px² · (JᵀJ)⁻¹`，`σ_px` 取重投影 RMS 与配置下限的较大者。
-- 输出位姿是**相机光学系**；外参由 SLAM 处理（见 30-slam.md §6）。
+- 输出位姿是**相机光学系**（官方 AprilTag 约定：x 右、y 上、z 朝前 → 与 OpenCV 光学系差 `diag(1,-1,-1)`，管线内部统一转成 OpenCV 光学系后再发布，SLAM 不需要知道用的哪个库）；外参由 SLAM 处理（见 30-slam.md §6）。
 
 ### 3.4 输出格式
 
@@ -248,12 +248,24 @@ struct TagObservationArray {
     publish_empty: true          # 无 tag 的帧也发
 ```
 
-### 3.6 性能
+### 3.6 性能（155H 实测，来源 `apriltag-detection-pose` skill §5）
 
-- 1440×1080 mono8：AprilTag3 单线程 ~4–8 ms（取决于 tag 数与 quad 阈值）；120 fps = 8.3 ms 预算，**紧**。
-  - 缓解 1：检测用 1/2 分辨率（720×540），角点在原分辨率细化（AprilTag3 内置 refine）。
-  - 缓解 2：Radxa Q8B 上 120 fps 可能不够，按相机配 `max_fps: 60` 跳帧处理（hub `LatestOnly` 自动完成）。
-- `cv::setNumThreads(1)`，不超订。
+1440×1080、t=4、3 个标签：
+
+| 步骤 | p50 | p99 |
+|---|---|---|
+| BayerRG8→GRAY（1.56 MP） | 0.47 ms | 0.90 ms |
+| 检测 dec=3 | **2.59 ms** | 4.53 ms |
+| 位姿 3 标签（正交迭代 10 次） | 0.56 ms | 1.43 ms |
+| **全链路** | **3.62 ms ≈ 276 fps** | **6.86 ms ≈ 146 fps** |
+
+- **120 fps 单相机有余量**（p99 146 fps）；dec=2 则 p99 146→≈ 221 fps 检测-only，但检测 p50 翻倍。
+- `nthreads` 2→4→6 **无差别**（四边形检测串行）：管线线程 `cv::setNumThreads(1)` 不会牺牲检测速度。
+- 位姿解算用 AprilTag 自带正交迭代 10 次（0.19 ms/标签），不要用 `estimate_tag_pose`（内部 50 次迭代 + 双解，慢 5 倍）。
+- 门控：`hamming > 0` 丢弃；`err2/err1 > 0.2`（平面二义性）丢弃；`decision_margin` 低于阈值丢弃。
+- 多相机在 155H 上：3 相机 dec=3 贴着 100 fps（p99），5 相机需 dec=4 或 ROI 跟踪快通道（t=2, dec=2, 1.32 ms）。
+- **Radxa Q8B 无实测**，按 A76 单核约为 155H P-core 的 4–6 倍估算（检测 ~10–16 ms），见 `70-capacity.md` §4。
+- 坐标系：OpenCV 的 AprilTag 字典与官方打印图差 180°，且 `R_apriltag = R_cv × diag(1,-1,-1)`；统一用官方库 + 本文档约定的 TL→TR→BR→BL，不要混用。
 
 ## 4. Calibration 管线（只管内参）
 

@@ -156,14 +156,17 @@ public:
 
 ### 4.2 与现有代码的映射
 
-| 现有 | 去向 |
+| 现有（`publisher/camera/hikcamare.{hpp,cpp}`，合并后） | 去向 |
 |---|---|
 | `hikcamare::MvsRuntime` / `DeviceList` | `MvsRuntime` 原样保留；`DeviceList` 退化为"控制线程内的一次性枚举句柄"，结果进 `DeviceRegistry` |
 | `hikcamare::DeviceSession` | 保留（含 `holdFrame/releaseFrame/waitFramesIdle`），新增 `registerExceptionCallback` |
-| `hikcamare::Grabber` | 保留，handler 由"发布到 Zenoh"改为"publish 到 FrameHub" |
-| `hikcamare::HikCamare` | 改名 `HikCamera`，实现 `ICamera`；**删掉 `PublisherFactory` 依赖** |
-| `TimestampState` | 移入 `CameraClock`（见 §7） |
-| `kImageBufferNodes` | 按缓冲预算计算（§6.4） |
+| `hikcamare::Grabber` | 保留；handler 已经是"交付 `pv::FrameSink`"，sink 从 `FrameRing` 换成 `FrameHub` 即可 |
+| `hikcamare::HikCamare` | 改名 `HikCamera`，实现 `ICamera`。**`PublisherFactory` 已删除**（`activate` 现在收 `shared_ptr<pv::FrameSink>` + `Options{buffers}`），无需再动 |
+| `ResolveNsPerTick()` | 保留（double，uptime 比值法）；进 `CameraClock` |
+| `TimestampState` | **整体替换**为 §7 的 `CameraClock`（水印锚点 + 漂移拟合） |
+| `HikCamare::Options::buffers` | 改为按缓冲预算计算（§6.4），不再是固定 8 |
+| `publisher/protocol/protocol.h` 的 `FramePtr = unique_ptr` | 改为 `shared_ptr<const Frame>`（§2） |
+| `publisher/protocol/frame_ring.{h,cpp}` | 替换为环形 `FrameHub`（§6）；其 `--slots >= --buffers` 会停流的实测结论是 §6.4 不变量的证据 |
 
 ## 5. CameraManager、状态机与重连
 
@@ -321,7 +324,7 @@ notify_one()                            // 唤醒一个在等的 Cursor（如果
 - 没有锁保护槽：**写者只有一个**，读者只读 `seq ≤ write_seq_` 的槽，所以不会读到正在被写的槽（写者写的槽 idx 对应的 seq > write_seq_，读者不会去读）。
 - 读者拷贝 `shared_ptr` 时，写者可能正在覆盖**另一个**槽，不影响；写者覆盖**这个**槽时，读者手里已经有强引用，安全。
 - `shared_ptr` 的 const 操作（拷贝）线程安全，多个读者同时拷贝同一个槽允许。
-- **风险点（待验证）**：`old` 析构可能在 SDK 回调线程调用 `MV_CC_FreeImageBuffer`。现有代码中 `releaseFrame` 已经在 Zenoh 传输线程（非 SDK 线程）调用过，但在 SDK 回调线程内调用未实测。验证方法：在 `publish` 里统计 `old.use_count()==1` 的次数，运行 10 分钟看是否出现 SDK 错误或死锁。若不安全，改为 `retire_queue_.push(std::move(old))`，由遥测线程每 10 ms 排空。
+- **风险点（待验证）**：`old` 析构可能在 SDK 回调线程调用 `MV_CC_FreeImageBuffer`。合并后的代码里 `releaseFrame` 在**消费者线程**（`FrameRing::takeLatest` 后 `FramePtr` 析构）和**覆盖时**（`FrameRing::publish` 覆盖最旧帧，运行在 SDK 回调线程）都会触发——后者已经在线上跑过，但 `FrameHub` 的覆盖频率更高（每帧都可能覆盖）。验证方法：在 `publish` 里统计 `old.use_count()==1` 的次数，运行 10 分钟看是否出现 SDK 错误或死锁。若不安全，改为 `retire_queue_.push(std::move(old))`，由遥测线程每 10 ms 排空。
 
 **take**（管线线程）：
 
@@ -375,24 +378,75 @@ SDK 缓存节点数 = slot_count + 消费者数 + 余量(2)
 
 ## 7. CameraClock
 
-现有实现只在启动时锁存 30 次、取最后一个增量，长期跑会有漂移。改为持续估计：
+设计依据是 `hikvision-timestamp-sync` skill 的实机结论（3240 帧、曝光 1 ms↔20 ms 交替）：**锚点必须用"曝光结束"的水印时戳，而不是 `DeviceTimestamp`（曝光开始）；锁存法单独用不可行。**
+
+### 7.1 时基换算
 
 ```
+dev_ts_ns = ticks × ns_per_tick          // ns_per_tick 必须是 double（10 ns 机型实测 1e8 ticks/s）
+```
+
+- `ns_per_tick` 由 `ResolveNsPerTick()` 用 `DeviceTimestamp / DeviceUptime` 比值求出（skill §1）；GenICam 标注不可信。
+- 帧的**采集时刻 = 曝光开始 = `dev_ts_ns`**（这是 SLAM 要的时间点）；水印 = 曝光结束，只用来对齐主机。
+
+### 7.2 主偏移估计（主路径：水印锚点）
+
+每帧在 SDK 回调里顺带做，**零额外 I/O**：
+
+```
+wm_ns   = sec*1e9 + cyc*125'000 + off*20              // 水印解码（skill §4）
+wm_abs  = dev_ts_ns - mod(dev_ts_ns - wm_ns, 30s)      // 用主时基解 30 s 回绕
+raw     = host_arrival_ns - wm_abs                     // host_arrival = 回调入口的 CLOCK_REALTIME
+offset  = min(raw) over 最近 N 帧（滑动窗口）          // 读出+USB+调度只有正向抖动 → 取最小值
+```
+
+- 取 `min` 而不是均值：`raw = 真偏移 + 非负传输延迟`，最小值最接近真值。
+- 窗口 N = 64 帧（120 fps 下约 0.5 s）；窗口最小值用单调队列 O(1) 维护。
+- 实测该锚点 p95 **0.12–0.17 ms**；若误用 `DeviceTimestamp` 做锚点，AE 下 p95 劣化到 **19 ms**。
+
+### 7.3 漂移估计
+
+设备时钟相对主机漂移实测 **+2.4～3.0 ppm（≈220 ms/天）**，必须补偿：
+
+- 每秒记录一个 `(host_ns, offset_min)` 样本，保留最近 **600 个（10 分钟）**，最小二乘拟合 `offset(t) = a + b·t`；`skew_ppm = -b × 1e6`。
+- 残差 > 3σ 的样本剔除（USB 偶发 3–10 ms 抖动）。
+- 1 ms 精度约需每 7 分钟重标定；拟合后由 `skew` 自动补偿，`a` 只需每 10 分钟刷一次。
+- **AE 期间不要用"相邻帧 dt"拟合速率**（曝光变化会让最小二乘拟合出假参数），只用上面的 offset-vs-time 拟合。
+
+### 7.4 换算与有效性
+
+```
+t_unix = dev_ts_ns + (a + b × (dev_ts_ns - t_ref))        // 线性补偿后的偏移
+```
+
+```cpp
 struct ClockInfo {
-    double   offset_ns = 0;     // unix_ns - ticks * ns_per_tick
-    double   skew_ppm = 0;      // 相对主机时钟的漂移
-    double   residual_ns = 0;   // 最近一次拟合残差（1σ）
-    uint64_t last_sync_unix_ns = 0;
-    int      samples = 0;
-    bool     valid = false;     // residual < 1ms 且 60s 内有样本 且 主机 PTP 锁定
+    double   offset_ns = 0;        // a：当前偏移
+    double   skew_ppm = 0;         // b：漂移
+    double   residual_ns = 0;      // offset 最小值窗口的 1σ（反映链路抖动）
+    uint32_t window_frames = 0;
+    uint64_t last_fit_unix_ns = 0;
+    uint8_t  anchor = 1;           // 0=watermark 1=latch_fallback（见 7.5）
+    bool     valid = false;
 };
 ```
 
-- 每 2 s 锁存一次（启动后前 30 s），之后每 10 s；多相机之间错开 100 ms。
-- 保留最近 16 个 `(unix_ns, ticks)` 样本，最小二乘拟合 `offset` 与 `skew`，残差 > 3σ 剔除。
-- `t_unix = ticks * ns_per_tick * (1 + skew_ppm*1e-6) + offset_ns`。
-- `valid` 还要 AND 上**主机 PTP 同步状态**（见 `80-time-sync.md`）：`CLOCK_REALTIME` 与 PTP 设备时钟偏差 < 1 ms。
+`valid = residual < 1 ms && 最近 60 s 有新样本 && 主机 PTP 锁定 && anchor == watermark`。
+
 - 每个相机的 `ClockInfo` 随 `pv/cameras/{sn}/info` 和状态快照发布；每条 tag 观测带 `clock_valid`。
+- 水印未开启时，`open()` 里尝试开启（`WatermarkEnable` / 水印项开关，节点名按机型 `dumpGenICamXML` 确认）；开不了则走 7.5。
+
+### 7.5 降级：锁存法（仅当水印不可用）
+
+`DeviceTimestampLatch` 命令往返 p50 0.75–1.5 ms、偶发 3–10 ms，且主机时间在命令返回后才读（偏移天然偏晚），**精度比水印差一个量级**。只在降级时用，并把 `anchor` 标为 `latch_fallback`：
+
+- 每 2 s 一次（启动后前 30 s），之后每 10 s；多相机错开 100 ms。
+- 保留 16 个样本，最小二乘 + 3σ 剔除。
+- 此时 `valid` 的残差阈值放宽到 3 ms，状态里明确显示"锁存法（降级）"。
+
+### 7.6 旧实现的问题
+
+现有 `TimestampState`（`publisher/camera/hikcamare.cpp`）只在启动时锁存 30 次取最后一个增量，且 `increment_ns` 用 `uint64_t`——前者会漂移 220 ms/天，后者遇到 3.9 ns/tick 机型会截断。迁移时整体替换为本节设计。
 
 ## 8. 控制面
 

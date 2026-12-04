@@ -32,11 +32,20 @@ Windows：用 Windows 自带的 **PTP 客户端**（`w32tm` 支持 PTP，需注�
 
 ## 3. 相机时钟 → 主机时钟
 
-相机有自己的硬件时钟（`DeviceTimestamp`，单位 tick，`DeviceTimestampIncrement` ns/tick）。现有 `latchTimestamp()` 用锁存法对齐主机 `system_clock`。主机 `system_clock` 被 PTP 锁定后，相机时间戳自动对齐到 PTP 域。
+相机有自己的硬件时钟（`DeviceTimestamp`，单位 tick）。**相机之间不直接同步**（USB 相机不支持 IEEE 1588；GigE 机型支持但本项目不依赖）。相机之间的同步通过"各自对齐主机"实现。
 
-持续估计见 `10-vision-core.md` §7：offset + skew 最小二乘拟合。
+主机 `CLOCK_REALTIME` 被 PTP 锁定后，相机时间戳自动对齐到 PTP 域。对齐方法、精度与降级策略完整见 `10-vision-core.md` §7 与 `hikvision-timestamp-sync` skill，要点：
 
-**相机之间不直接同步**（不用相机的 PTP 功能，海康 GigE 相机支持 IEEE 1588 但 USB 不支持）。相机之间的同步通过"各自对齐主机"实现，精度 = 各自的锁存残差（< 50 µs）。
+| 项 | 结论 |
+|---|---|
+| 时基 | `dev_ts_ns = ticks × ns_per_tick`，`ns_per_tick` 用 `DeviceTimestamp/DeviceUptime` 比值求（double） |
+| 采集时刻 | = `DeviceTimestamp` = **曝光开始**（SLAM 用这个） |
+| 主偏移锚点 | **水印时戳 = 曝光结束**；`offset = min(host_arrival − wm_abs)` 滑动窗口 |
+| 精度 | 水印锚点 p95 **0.12–0.17 ms**；误用曝光开始做锚点 AE 下劣化到 19 ms；锁存法单独用 p50 0.75–1.5 ms |
+| 漂移 | 设备相对主机 **+2.4～3.0 ppm（≈220 ms/天）**，offset-vs-time 线性拟合补偿 |
+| 降级 | 水印不可用 → 锁存法，残差阈值放宽到 3 ms 并标记 |
+
+**PTP 解决的是"主机之间"的同步，不是"相机到主机"的同步。** 多机协同时总误差 = PTP 主机间偏差（< 10 µs 硬件时间戳）+ 各相机到主机的 USB 抖动（~0.1–0.2 ms）。后者是天花板，软件层面无法再降；需要更高精度时用硬件触发或 GigE+PTP 机型。
 
 ## 4. IMU / 里程计 / 其他传感器
 
@@ -76,6 +85,6 @@ locked  = gmPresent && |offset_us| < 1000 && age_s < 5
 ## 7. 验证实验
 
 1. 两台机器 PTP 锁定后，各自每 100 ms 打一次 `CLOCK_REALTIME` 到日志，比对偏差分布（应 < 10 µs 硬件时间戳，< 100 µs 软件时间戳）。
-2. 两台相机拍同一个 LED 闪烁（1 Hz，硬件驱动），用 tag 观测时间戳反推闪烁时刻，两相机差应 < 100 µs。
+2. 两台相机拍同一个 LED 闪烁（1 Hz，硬件驱动），用 tag 观测时间戳反推闪烁时刻，两相机差应 **< 0.3 ms**（各自 USB 抖动 p95 ≈ 0.15 ms 的叠加）；若 > 1 ms 先查是否误用了曝光开始做锚点。
 3. 拔掉一台机器的 PTP 网线：5 s 内 `ptp.locked=false`、所有观测 `clock_valid=false`。
 4. 闰秒/TAI：确认 `phc2sys` 配置是 `-w`（UTC）而不是 TAI，否则所有时间戳差 37 s。

@@ -113,7 +113,7 @@ synthetic_camera        (EXE)    tools/
 | 编译器 | MSVC 19.3x（VS2022） | GCC 13+ / Clang 17+ | 两者都要 `/W4` / `-Wall -Wextra` 干净 |
 | 第三方 | vcpkg | vcpkg 或系统包（apt） | OpenCV、Eigen、GTSAM、nlohmann、yaml-cpp、spdlog、httplib 两边一致 |
 | zenoh-c / zenoh-cpp | `D:/3rd-lib` 预编译 | 源码构建（zenoh-c 是 Rust，需 cargo）或 apt | ARM 上必须自编译 |
-| ffmpeg | WinGet 的 ffmpeg 8（已验证含 qsv/mf） | apt `libavcodec-dev`（Ubuntu 自带 qsv/vaapi）| Radxa 需自编译带 `--enable-rkmpp` 的 ffmpeg |
+| ffmpeg | **vcpkg `ffmpeg` 已在 `vcpkg.json`（features: gpl, x264, openssl, qsv）**；WinGet ffmpeg 8 仅作命令行验证（含 h264_qsv/h264_mf） | apt `libavcodec-dev`（Ubuntu 自带 qsv/vaapi），或 vcpkg 同一套 | Radxa 需自编译带 `--enable-rkmpp` 的 ffmpeg |
 | MVS SDK | `C:/Program Files (x86)/MVS/Development` | `/opt/MVS` | API 相同，路径不同 |
 | 线程命名 | `SetThreadDescription` | `pthread_setname_np` | 封装 `pv::ThisThread::SetName` |
 | 热插拔 | `CM_Register_Notification` | libudev | 封装 `IDeviceWatcher` |
@@ -184,7 +184,7 @@ execute/                              (Windows)  /  opt/photonvision/  (Linux)
 | 风险 | 影响 | 缓解 |
 |---|---|---|
 | USB 控制器拓扑不够（5 台 179 MB/s） | 取流断流，软件无解 | **先查硬件**；每控制器 ≤ 2 台；GigE 需 2.5G+ |
-| Radxa Q8B 的 AprilTag 单核 ~25 ms | 120 fps 全检不可能 | hub 跳帧到 40–60 fps；v2 RGA + RKNN |
+| Radxa Q8B 的 AprilTag 单核 ~15–22 ms（估算，无实测） | 120 fps 全检不可能 | hub 跳帧到 45–65 fps；v2 RGA + RKNN |
 | GTSAM 在 Windows / ARM 构建困难 | SLAM 延期 | 备选 Ceres；`IBackend` 隔离 |
 | Windows PTP 客户端不成熟 | 多机时间同步 | 待验证（决策 #21）；Intel 网卡 PTP / Meinberg；退而求其次 NTP（精度 ~1 ms，只够 tag 不够 IMU） |
 | `MV_CC_FreeImageBuffer` 在 SDK 回调线程调用不安全 | FrameHub 覆盖旧帧时可能死锁 | 先写探针测试；必要时改 `RetireQueue` |

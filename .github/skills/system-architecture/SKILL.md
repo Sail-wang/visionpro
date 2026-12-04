@@ -228,7 +228,7 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 
 - **时间域**：整条链路（相机、IMU、其他机器）统一到一个 **PTP 域**（默认 domain 0，`ptp4l` / Windows `PTP` 服务）。PTP 硬件时间戳交换机/网卡是前提；所有主机 `CLOCK_REALTIME` 被 `phc2sys`/PTP 服务锁定到 PTP 时钟。
 - **表示**：契约里统一用 **Unix ns（UTC，含闰秒偏移）**，因为相机 SDK 的 `DeviceTimestampLatch` 对齐的就是主机 `system_clock`。PTP 的 TAI 与 UTC 相差固定 37 s（2026 年），**换算只在驱动边界做一次**，进程内部不出现 TAI。
-- 相机：设备 tick × `DeviceTimestampIncrement` + 锁存法标定的 offset（现有 `TimestampState`）。只在启动时标 30 次不够，多相机 SLAM 需要**持续估计 offset / drift**（见 `10-vision-core.md` §7）。
+- 相机：`dev_ts_ns = ticks × ns_per_tick`（`ns_per_tick` 用 `DeviceTimestamp/DeviceUptime` 比值求，double；GenICam 标注可能是 tick 频率而非 ns/tick）。主偏移用**水印时戳（曝光结束）做锚点**：`offset = min(host_arrival − wm_abs)` 滑动窗口，p95 0.12–0.17 ms；锁存法单独用 p50 0.75–1.5 ms，只做降级。设备漂移 +2.4～3.0 ppm（≈220 ms/天），用 offset-vs-time 线性拟合补偿。细节见 `10-vision-core.md` §7 与 `hikvision-timestamp-sync` skill。
 - IMU / 里程计驱动必须映射到同一时间基；多机时各主机 PTP 锁定后，时间戳直接可比。
 - **每条观测带 `clock_valid`**：主机 PTP 失锁 / 相机时钟残差过大 → `false`，SLAM 决定是否使用。
 - 多传感器融合的成败多半在时间同步，不在算法。
@@ -237,7 +237,7 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 
 **已有且应保留**（以 `ring-buffer-pipeline` 合并后的目录为准）
 - `publisher/camera/hikcamare.{hpp,cpp}`：分层 RAII（MvsRuntime → DeviceList → DeviceSession → Grabber → HikCamare）、在途帧记账 `holdFrame/releaseFrame`、`TimestampState`；sink 已是 `FrameSink`（不再依赖 Zenoh publisher）。
-- `publisher/protocol/protocol.h`：`pv::Frame` / `FrameMeta` / `PixelLease` / `FrameSink`；`frame_ring.{h,cpp}` 是单消费者环形队列，**将被环形 FrameHub 取代**（§2）。
+- `publisher/protocol/protocol.h`：`pv::Frame` / `FrameMeta` / `PixelLease` / `FrameSink`；`frame_ring.{h,cpp}` 是单消费者环形队列（`takeLatest/takeNext`），**将被环形 FrameHub 取代**（§2）。`publisher/main.cpp` 已用 `--slots/--buffers` 验证"槽数 ≥ 缓冲节点数会停流"，这是 §2 不变量的实测依据。
 - `msg/`：fastddsgen 4.3.0 生成的 `builtin_interfaces/Time`、`std_msgs/Header`、`sensor_msgs/{CameraInfo,Image,RegionOfInterest}`。
 - 相关 skill：`apriltag-detection-pose`（检测选型、坐标约定、100 fps 预算）、`hikvision-timestamp-sync`（时标换算与主机对齐）。
 
@@ -267,7 +267,7 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 2. FrameHub 扇出到 3 条空管线的 CPU / 丢帧 / in-flight 峰值；TSAN。
 3. AprilTag 单帧耗时在 155H / Q8B（决定 Q8B 的 `max_fps`）。
 4. QSV / MPP 5 路 720p30 并发编码 + WebCodecs 端到端延迟。
-5. 双机 PTP 锁定后时间戳偏差；双相机拍同一闪烁源测 offset / drift（`80-time-sync.md` §7）。
+5. 双机 PTP 锁定后时间戳偏差；双相机拍同一闪烁源测 offset / drift（`80-time-sync.md` §7）；Q8B 上 AprilTag 单帧耗时（155H 已有实测 3.62/6.86 ms）。
 6. `MV_CC_FreeImageBuffer` 在 SDK 回调线程内调用是否安全（决策 #13）。
 
 ## 11. 已知坑
@@ -279,9 +279,11 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 - `cv::setNumThreads` 必须显式设置，否则每条管线各自拉满 OpenCV 线程池导致超订。
 - `serialize_msg_prefix` 的零拷贝技巧依赖"最后一个成员是空字节序列且位于缓冲末尾"，只对那种消息形状成立；新架构下不再使用。
 - CameraInfo 不要和图像同 key 每帧发。
+- 海康 `DeviceTimestampIncrement` 可能是 tick 频率（1e8 ticks/s）而不是 ns/tick，u64 乘法 3 小时就溢出；`ns_per_tick` 必须 double（`hikvision-timestamp-sync` skill §1）。
+- 时间锚点必须用曝光结束（水印），用曝光开始（`DeviceTimestamp`）做锚点在 AE 下偏移抖动 p95 劣化到 19 ms。
 - OpenCV 的 AprilTag 字典与官方打印图相差 180°，两库的标签坐标系也差一个 `diag(1,-1,-1)`；混用库与打印图前先按 `apriltag-detection-pose` skill 验证朝向。
 - `#pragma pack` 结构体只用 `memcpy` 访问；ARM 上未对齐访问会崩。
-- Radxa Q8B 上 AprilTag 单核 ~25 ms → 120 fps 不可能全检，靠 hub 跳帧到 40–60 fps。
+- Radxa Q8B 上 AprilTag 单核 ~15–22 ms（估算）→ 120 fps 不可能全检，靠 hub 跳帧到 45–65 fps。
 - Windows 原生 PTP 支持有限，多机同步前先验证（决策 #21）。
 
 ## 12. 决策记录
@@ -313,6 +315,9 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 | 23 | 2026-12-04 | 热路径用手写 POD（`libs/wire`），fastddsgen 生成 struct 只作字段参考、ROS2 桥接时才需要 | 生成的 struct 含 `std::string/vector`，不可 `memcpy`、不可 `static_assert` | 已定 |
 | 24 | 2026-12-04 | Preview 带宽/编码：≤720p 保长宽比、H.264 硬编（QSV/MF/RKMP/x264 回退）、GOP 30、每帧一段 Annex-B | 低延迟 + 订阅者快速进入 | 已定 |
 | 25 | 2026-12-04 | Calib 管线复用 Preview 编码器（`InjectOverlay`），不自己开编码器 | 硬编会话稀缺；标定画面带角点叠加 | 已定 |
+| 26 | 2026-12-04 | 相机时钟：**水印锚点（曝光结束）+ offset-vs-time 漂移拟合**为主路径，锁存法降级 | `hikvision-timestamp-sync` 实测：水印锚点 p95 0.12–0.17 ms，曝光开始锚点 AE 下 19 ms，锁存法 p50 0.75–1.5 ms；漂移 ≈220 ms/天 | 已定（修订 §7 原锁存法描述） |
+| 27 | 2026-12-04 | AprilTag 预算采用 155H 实测：全链路 3.62 ms p50 / 6.86 ms p99（dec=3，3 标签） | `apriltag-detection-pose` skill §5；5×120 fps 在 155H 上 CPU 宽裕，瓶颈是 USB 拓扑 | 已定 |
+| 28 | 2026-12-04 | Q8B 数字标注为估算（无实测），A76 ≈ 4–6× 155H P-core | 尚无 Radxa 实机数据 | 待验证 |
 
 ## 13. 如何更新本文
 

@@ -46,6 +46,19 @@
 
 规则：**MVS SDK 只允许被 `camera/hik/` 引用**；**zenoh 头只允许被 `libs/zenoh_io/` 和各进程的 `app/` 引用**（管线代码不直接碰 zenoh，用 `PipelineContext` 注入的发布接口）；**ffmpeg/libavcodec 只允许被 `libs/video/` 引用**。
 
+### 现状 → 目标的迁移映射（合并 `ring-buffer-pipeline` 后）
+
+| 现在（已合并） | 目标 | 动作 |
+|---|---|---|
+| `publisher/camera/hikcamare.{hpp,cpp}` | `camera/hik/` | 移动 + 改名 `HikCamera` 实现 `ICamera`；`PublisherFactory` 已删，sink 已是 `FrameSink` |
+| `publisher/protocol/protocol.h` | `libs/protocol/` | 移动；`FramePtr` → `shared_ptr` |
+| `publisher/protocol/frame_ring.{h,cpp}` | `libs/protocol/frame_hub.{h,cpp}` | 替换为环形 FrameHub + Cursor |
+| `publisher/main.cpp` | `tools/synthetic_camera` + `core/app` | 其 CLI 基准逻辑迁到 `tests/bench/` |
+| `publisher/CMakeLists.txt` | `camera/hik/CMakeLists.txt` | 已只链 MVS + 标准库，拆分成本低 |
+| `msg/`（fastddsgen 生成物） | 删除，改为 `idl/upstream` + 构建期生成 | 见 `50-messages.md` |
+| `viewer/`（CDR + OpenCV 显示） | 订阅 H.264 的调试工具 | 重写 |
+| `vcpkg.json` 的 `ffmpeg[gpl,x264,openssl,qsv]` | `libs/video` | 直接复用 |
+
 ## 进程与线程总表
 
 | 进程 | 常驻线程 | 说明 |
@@ -70,7 +83,7 @@
 | M0 | `libs/protocol` + FrameHub（环形队列）+ 合成相机源 | 扇出 3 消费者、10 分钟零泄漏、in-flight 不超预算、TSAN 干净 |
 | M0.5 | **负载实测**（`70-capacity.md` §8 的 6 项） | 155H / Q8B 的取流、编码、检测基线数字 |
 | M1 | core：设备注册表 + 相机层 + 重连 + Preview（H.264 懒加载） | 浏览器 WebCodecs 看到 720p30；拔插相机 5 s 内恢复 |
-| M2 | core：AprilTag 管线 + `libs/wire` | 观测消息可被独立订阅者解析；Q8B 上确认 40–60 fps 跳帧 |
+| M2 | core：AprilTag 管线 + `libs/wire` | 观测消息可被独立订阅者解析；Q8B 上确认 45–65 fps 跳帧（实测替换估算） |
 | M3 | slam 骨架（GTSAM 固定滞后） | 单相机 tag 输入 → 位姿输出，重启相机不丢图 |
 | M4 | server + 静态前端 | 发现未配置相机 → 页面添加 → 下发生效；进程崩溃自动拉起 |
 | M5 | Calibration（ChArUco 内参）+ SLAM 外参精修 | 内参 RMS < 0.5 px；外参扰动 2 cm/1° 收敛 |
