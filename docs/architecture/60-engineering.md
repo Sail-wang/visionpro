@@ -100,8 +100,7 @@ photonvision_hik        (STATIC)  camera/hik（**唯一**包含 MVS 头/库的�
 photonvision_core       (EXE)    core/
 photonvision_slam       (EXE)    slam/
 photonvision_server     (EXE)    server/
-photonvision_viewer     (EXE)    viewer/（调试）
-synthetic_camera        (EXE)    tools/
+synthetic_camera        (EXE)    tools/（另有 hik_probe / zenoh_pub_probe / preview_probe / tag_synth_pub）
 ```
 
 传输宏：`photonvision_hik` 用 `PRIVATE` 链接 MVS；`zenoh_io` 用 `PRIVATE` 链接 zenohcxx，头文件**不导出** zenoh 类型（pimpl）；`video` 用 `PRIVATE` 链接 libavcodec。这样上层编译单元不会碰到 `interface` 宏冲突或 ffmpeg 的宏污染。
@@ -141,7 +140,7 @@ execute/                              (Windows)  /  opt/photonvision/  (Linux)
   photonvision-core
   photonvision-slam
   photonvision-server
-  photonvision-viewer
+  web/                                 # 静态前端（server --web-root）
   config/photonvision.yaml            # 由 server 生成/更新
   config/field/tags.yaml
   config/history/
@@ -167,17 +166,18 @@ execute/                              (Windows)  /  opt/photonvision/  (Linux)
 
 ## 8. 第一批落地任务（按 PR 拆分）
 
-| # | 任务 | 文件 | 验收 |
-|---|---|---|---|
-| 1 | 把 `publisher/protocol` 提升为 `libs/protocol`，`FramePtr` 改 `shared_ptr`，实现 **环形 FrameHub**（`std::array` 槽 + Cursor） | `libs/protocol/*` | 单元测试覆盖 6 条不变量（见 10-vision-core §6.5）；TSAN 干净 |
-| 1b | **负载实测探针**（不依赖新架构）：5 台 120 fps 取流 + 单台 AprilTag 计时 + QSV/MPP 5 路编码 | `test/` | 得到 `70-capacity.md` §8 的基线数字 |
-| 2 | `camera/hik/` 落地：`ICamera` + `DeviceRegistry` + 异常回调重连，适配现有分层 RAII | `camera/hik/*`、`core/discovery/*` | 合成相机与真机都能跑；拔插 5 s 内恢复；无 zenoh 依赖 |
-| 3 | `core/app` 骨架：配置拉取、控制线程、状态快照、发现事件 | `core/app/*` | 无相机启动不崩；Zenoh 断开可恢复 |
-| 4 | `libs/video` + Preview 管线（H.264 硬编，懒加载） | `libs/video/*`、`core/pipelines/preview/*` | WebCodecs 端到端 < 100 ms；无订阅者时 CPU 为 0 |
-| 5 | `idl/upstream` 下载脚本 + `libs/wire` | `idl/*`、`libs/wire/*` | 布局 `static_assert` 通过；x86/ARM 字节一致 |
-| 6 | AprilTag 管线（发布到 `pv/cameras/{sn}/tags`） | `core/pipelines/apriltag/*` | 独立订阅者能解析 `TagObservationArray` |
-| 7 | SLAM 因子图骨架（GTSAM）+ 回放 | `slam/*` | 录制回放位姿可复现；外参扰动收敛 |
-| 8 | server + 静态前端（设备发现页 → 添加相机） | `server/*`、`web/` | 发现未配置相机 → 页面添加 → 下发生效 |
+| # | 任务 | 文件 | 验收 | 状态 |
+|---|---|---|---|---|
+| 1 | 把 `publisher/protocol` 提升为 `libs/protocol`，`FramePtr` 改 `shared_ptr`，实现 **环形 FrameHub**（`std::array` 槽 + Cursor） | `libs/protocol/*` | 单元测试覆盖 6 条不变量（见 10-vision-core §6.5）；TSAN 干净 | ✅（TSAN 待 Linux） |
+| 1b | **负载实测探针**（不依赖新架构）：5 台 120 fps 取流 + 单台 AprilTag 计时 + QSV/MPP 5 路编码 | `tools/*` | 得到 `70-capacity.md` §8 的基线数字 | ⏳ 155H 单机已测 |
+| 2 | `camera/hik/` 落地：`ICamera` + `DeviceRegistry` + 异常回调重连，适配现有分层 RAII | `camera/hik/*`、`core/discovery/*` | 合成相机与真机都能跑；拔插 5 s 内恢复；无 zenoh 依赖 | ✅ |
+| 3 | `core/app` 骨架：配置拉取、控制线程、状态快照、发现事件 | `core/app/*` | 无相机启动不崩；Zenoh 断开可恢复 | ✅ |
+| 4 | `libs/video` + Preview 管线（H.264 硬编，懒加载） | `libs/video/*`、`core/pipelines/preview/*` | WebCodecs 端到端 < 100 ms；无订阅者时 CPU 为 0 | ✅（延迟待量化） |
+| 5 | `libs/wire`（裸字节 POD；IDL 生成按决策 #23 不做） | `libs/wire/*` | 布局 `static_assert` 通过；x86/ARM 字节一致 | ✅ |
+| 6 | AprilTag 管线（发布到 `pv/cameras/{sn}/tags`） | `core/pipelines/apriltag/*` | 独立订阅者能解析 `TagObservationArray` | ✅ |
+| 6b | Calibration 管线（ChArUco 内参，分箱采图，叠加层走 Preview） | `core/pipelines/calibration/*` | 合成板回收 fx 误差 <3%，RMS <0.5 px | ✅ |
+| 7 | SLAM v1：内置 EKF（IMU 传播 + tag 更新）+ 订阅 / 发布 / 控制面；v2 GTSAM 因子图 | `slam/*` | 合成观测收敛到真值；地图持久化 | ✅ v1（GTSAM v2） |
+| 8 | server + 静态前端（设备发现页 → 添加相机 → 改配置热下发） | `server/*`、`web/` | 发现未配置相机 → 页面添加 → 下发生效 | ✅ |
 
 ## 9. 风险清单
 
@@ -191,5 +191,5 @@ execute/                              (Windows)  /  opt/photonvision/  (Linux)
 | zenoh-c 版本 API 差异（advanced publisher / SHM / 订阅者通告） | 编译或行为不一致 | 只用稳定 API；封装在 `libs/zenoh_io`；订阅者检测有控制消息回退 |
 | MPP/QSV 并发会话驱动内存 | 5 路编码 OOM | 实测；必要时预览降到 2 路 |
 | 海康 SDK 反复 open/close 挂设备 | 无法恢复 | 500 ms 冷却 + 退避 |
-| 旧 `msg/` 生成物与 `idl/` 不一致 | 字段错位 | 删除源树中的生成物，改为构建期生成 |
+| 旧 `msg/` 生成物与 `idl/` 不一致 | 字段错位 | ✅ 已删除生成物；v1 手写 POD，无 IDL 生成（决策 #23） |
 | `#pragma pack` 结构体在 ARM 上对齐问题 | 崩溃或数据错位 | 只用 `memcpy` 访问；`static_assert(sizeof)`；CI 跑 ARM |

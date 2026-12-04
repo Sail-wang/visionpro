@@ -23,41 +23,39 @@
 ## 目标目录结构
 
 ```
-<repo>/
-  idl/
-    upstream/               # 从 ros2/common_interfaces 下载的 .idl（固定 commit，保留许可头）
-    pv_msgs/msg/*.idl       # 自建消息（TagObservation 等）
+<repo>/                              # ✅ = 2026-12-05 已落地
   libs/
-    protocol/               # pv::Frame / FrameMeta / PixelLease / FrameHub（进程内，无依赖）
-    wire/                   # 裸字节 POD 编解码 + JSON 镜像
-    zenoh_io/               # Session / Publisher / Queryable 的 RAII 封装 + 订阅者计数 + QoS 预设
-    video/                  # IVideoEncoder（ffmpeg/libavcodec：qsv / mf / rkmpp / x264）
-  core/                     # photonvision-core
-    app/  discovery/  control/  camera/  frame/  pipeline/  pipelines/  telemetry/
-  slam/                     # photonvision-slam（因子图）
-    app/  input/  time/  estimator/  map/  output/
-  server/                   # photonvision-server
-    http/  config/  orchestration/  zenoh_client/  web/（静态 SPA 构建产物）
-  camera/hik/               # 海康驱动实现（只有此处依赖 MVS SDK）
-  viewer/                   # 调试工具（订阅 H.264 预览）
-  config/                   # 运行期配置、场地图、历史
+    protocol/               # ✅ pv::Frame / FrameMeta / PixelLease / 环形 FrameHub（进程内，无依赖）
+    wire/                   # ✅ 裸字节 POD 编解码 + JSON 镜像（手写 POD 即线格式，决策 #23）
+    platform/               # ✅ 线程名 / 时间 / USB 热插拔 / yaml→json
+    zenoh_io/               # ✅ Session / Publisher / Subscriber / Queryable 的 RAII 封装 + 订阅者计数 + QoS 预设
+    video/                  # ✅ IVideoEncoder（ffmpeg/libavcodec：qsv / mf / nvenc / x264）
+  core/                     # ✅ photonvision-core
+    app/  discovery/  control/  camera/  pipeline/  pipelines/{preview,apriltag,calibration}/  telemetry/
+  slam/                     # ✅ photonvision-slam（v1 内置 EKF；v2 因子图）
+    slam_app / ekf_localizer / tag_map / bounded_queue
+  server/                   # ✅ photonvision-server
+    config_store / zenoh_bridge / http_api / process_supervisor
+  web/                      # ✅ 静态前端（无构建）：index.html / app.js / style.css
+  camera/hik/               # ✅ 海康驱动实现（只有此处依赖 MVS SDK）
+  tools/                    # ✅ hik_probe / zenoh_pub_probe / preview_probe / tag_synth_pub / synthetic_camera
+  config/                   # 运行期配置、场地图、历史、缓存
   execute/                  # 部署输出
 ```
 
-规则：**MVS SDK 只允许被 `camera/hik/` 引用**；**zenoh 头只允许被 `libs/zenoh_io/` 和各进程的 `app/` 引用**（管线代码不直接碰 zenoh，用 `PipelineContext` 注入的发布接口）；**ffmpeg/libavcodec 只允许被 `libs/video/` 引用**。
+规则：**MVS SDK 只允许被 `camera/hik/` 引用**；**zenoh 头只允许被 `libs/zenoh_io/` 和各进程的 `app/` / bridge 引用**（管线代码不直接碰 zenoh，用 `PipelineContext` 注入的发布接口）；**ffmpeg/libavcodec 只允许被 `libs/video/` 引用**。
 
-### 现状 → 目标的迁移映射（合并 `ring-buffer-pipeline` 后）
+### 现状 → 目标的迁移映射（已全部完成）
 
-| 现在（已合并） | 目标 | 动作 |
+| 原来（`ring-buffer-pipeline` 合并后） | 目标 | 动作 |
 |---|---|---|
-| `publisher/camera/hikcamare.{hpp,cpp}` | `camera/hik/` | 移动 + 改名 `HikCamera` 实现 `ICamera`；`PublisherFactory` 已删，sink 已是 `FrameSink` |
-| `publisher/protocol/protocol.h` | `libs/protocol/` | 移动；`FramePtr` → `shared_ptr` |
-| `publisher/protocol/frame_ring.{h,cpp}` | `libs/protocol/frame_hub.{h,cpp}` | 替换为环形 FrameHub + Cursor |
-| `publisher/main.cpp` | `tools/synthetic_camera` + `core/app` | 其 CLI 基准逻辑迁到 `tests/bench/` |
-| `publisher/CMakeLists.txt` | `camera/hik/CMakeLists.txt` | 已只链 MVS + 标准库，拆分成本低 |
-| `msg/`（fastddsgen 生成物） | 删除，改为 `idl/upstream` + 构建期生成 | 见 `50-messages.md` |
-| `viewer/`（CDR + OpenCV 显示） | 订阅 H.264 的调试工具 | 重写 |
-| `vcpkg.json` 的 `ffmpeg[gpl,x264,openssl,qsv]` | `libs/video` | 直接复用 |
+| `publisher/camera/hikcamare.{hpp,cpp}` | `camera/hik/hik_camera.{hpp,cpp}` | ✅ 改名 `HikCamera` 实现 `ICamera`；sink 换成 FrameHub |
+| `publisher/protocol/protocol.h` | `libs/protocol/` | ✅ `FramePtr` → `shared_ptr` |
+| `publisher/protocol/frame_ring.{h,cpp}` | `libs/protocol/frame_hub.{h,cpp}` | ✅ 环形 FrameHub + Cursor |
+| `publisher/main.cpp` | `tools/synthetic_camera` + `core/app` | ✅ |
+| `msg/`（fastddsgen 生成物） | 删除 | ✅ 决策 #23：手写 POD 即线格式，不再需要 IDL 生成 |
+| `viewer/`（CDR + OpenCV 显示） | `web/`（WebCodecs 静态页） | ✅ 删除 |
+| `vcpkg.json` 的 `ffmpeg[gpl,x264,openssl,qsv]` | `libs/video` | ✅ 直接复用 |
 
 ## 进程与线程总表
 
@@ -78,13 +76,13 @@
 
 ## 里程碑
 
-| 里程碑 | 交付 | 验收 |
-|---|---|---|
-| M0 | `libs/protocol` + FrameHub（环形队列）+ 合成相机源 | 扇出 3 消费者、10 分钟零泄漏、in-flight 不超预算、TSAN 干净 |
-| M0.5 | **负载实测**（`70-capacity.md` §8 的 6 项） | 155H / Q8B 的取流、编码、检测基线数字 |
-| M1 | core：设备注册表 + 相机层 + 重连 + Preview（H.264 懒加载） | 浏览器 WebCodecs 看到 720p30；拔插相机 5 s 内恢复 |
-| M2 | core：AprilTag 管线 + `libs/wire` | 观测消息可被独立订阅者解析；Q8B 上确认 45–65 fps 跳帧（实测替换估算） |
-| M3 | slam 骨架（GTSAM 固定滞后） | 单相机 tag 输入 → 位姿输出，重启相机不丢图 |
-| M4 | server + 静态前端 | 发现未配置相机 → 页面添加 → 下发生效；进程崩溃自动拉起 |
-| M5 | Calibration（ChArUco 内参）+ SLAM 外参精修 | 内参 RMS < 0.5 px；外参扰动 2 cm/1° 收敛 |
-| M6 | PTP 多机验证（`80-time-sync.md` §7） | 两机时间戳偏差 < 100 µs；失锁 5 s 内 `clock_valid=false` |
+| 里程碑 | 交付 | 验收 | 状态（2026-12-05） |
+|---|---|---|---|
+| M0 | `libs/protocol` + FrameHub（环形队列）+ 合成相机源 | 扇出 3 消费者、10 分钟零泄漏、in-flight 不超预算、TSAN 干净 | ✅ 单测通过（TSAN 待 Linux） |
+| M0.5 | **负载实测**（`70-capacity.md` §8 的 6 项） | 155H / Q8B 的取流、编码、检测基线数字 | ⏳ 155H 单机已测；多机 / Q8B 待做 |
+| M1 | core：设备注册表 + 相机层 + 重连 + Preview（H.264 懒加载） | 浏览器 WebCodecs 看到 720p30；拔插相机 5 s 内恢复 | ✅ 浏览器出图（QSV 960×720@30）；拔插待测 |
+| M2 | core：AprilTag 管线 + `libs/wire` | 观测消息可被独立订阅者解析；Q8B 上确认 45–65 fps 跳帧（实测替换估算） | ✅ 155H 120 fps / 2 ms；Q8B 待测 |
+| M3 | slam 骨架（v1 内置 EKF，v2 GTSAM 固定滞后） | 单相机 tag 输入 → 位姿输出，重启相机不丢图 | ✅ EKF 端到端（合成观测 <0.5 mm）；GTSAM 为 v2 |
+| M4 | server + 静态前端 | 发现未配置相机 → 页面添加 → 下发生效；进程崩溃自动拉起 | ✅ 页面改配置 → core 热应用；退避重启已实现 |
+| M5 | Calibration（ChArUco 内参）+ SLAM 外参精修 | 内参 RMS < 0.5 px；外参扰动 2 cm/1° 收敛 | ✅ 内参（合成板 fx 误差 <3%，RMS <0.5）；外参精修 v2 |
+| M6 | PTP 多机验证（`80-time-sync.md` §7） | 两机时间戳偏差 < 100 µs；失锁 5 s 内 `clock_valid=false` | ⏳ |

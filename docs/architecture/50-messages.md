@@ -9,6 +9,8 @@
 
 ## 2. 目录
 
+> **v1 实现状态（2026-12-05）**：按决策 #23，热路径直接用 `libs/wire` 手写 POD（`#pragma pack(1)` + `static_assert`），**没有 `idl/` 目录，也没有 fastddsgen 步骤**。下面的 IDL / 生成章节是"将来接 ROS2 桥接时"的方案，保留作设计参考。`pv_msgs/TagObservation` 等的字段定义以 `libs/wire/wire.h` 为准（§5）。
+
 ```
 idl/
   README.md                  # 来源 commit、许可、下载脚本

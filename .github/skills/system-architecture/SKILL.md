@@ -233,31 +233,39 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 - **每条观测带 `clock_valid`**：主机 PTP 失锁 / 相机时钟残差过大 → `false`，SLAM 决定是否使用。
 - 多传感器融合的成败多半在时间同步，不在算法。
 
-## 8. 当前代码状态（2026-12-04）
+## 8. 当前代码状态（2026-12-05）
 
-**已有且应保留**（以 `ring-buffer-pipeline` 合并后的目录为准）
-- `publisher/camera/hikcamare.{hpp,cpp}`：分层 RAII（MvsRuntime → DeviceList → DeviceSession → Grabber → HikCamare）、在途帧记账 `holdFrame/releaseFrame`、`TimestampState`；sink 已是 `FrameSink`（不再依赖 Zenoh publisher）。
-- `publisher/protocol/protocol.h`：`pv::Frame` / `FrameMeta` / `PixelLease` / `FrameSink`；`frame_ring.{h,cpp}` 是单消费者环形队列（`takeLatest/takeNext`），**将被环形 FrameHub 取代**（§2）。`publisher/main.cpp` 已用 `--slots/--buffers` 验证"槽数 ≥ 缓冲节点数会停流"，这是 §2 不变量的实测依据。
-- `msg/`：fastddsgen 4.3.0 生成的 `builtin_interfaces/Time`、`std_msgs/Header`、`sensor_msgs/{CameraInfo,Image,RegionOfInterest}`。
-- 相关 skill：`apriltag-detection-pose`（检测选型、坐标约定、100 fps 预算）、`hikvision-timestamp-sync`（时标换算与主机对齐）。
+**三进程全部落地**（分支 `agents/goal-skill`，每个模块一个提交；构建：`cmake --preset windows` → `cmake --build build --config Release` → `ctest`，11 个测试套件）：
 
-**差距**
-- `FramePtr = unique_ptr<const Frame>` 是独占所有权，`FrameRing` 只服务单消费者：做不了 ≤3 管线扇出，也做不了 N→1。
-- 没有管线抽象、没有 SLAM、没有服务后端、没有 `TagObservation`、没有多相机同步。
-- `msg/` 里**没有任何 `.idl` 源文件**，只有生成后的 `.hpp`，无法重新生成。新的 `pv_msgs` 必须先补 `idl/`（见 `docs/architecture/50-messages.md`）。
-- Zenoh 路径上 CameraInfo 与图像每帧发到同一个 key；`viewer/main.cpp` 一帧约 4 次整帧拷贝（`as_vector` → `deserialize` 进 vector → `cvtColor/clone` → `latest().clone()`）。
-- 依赖位置：zenoh-c `D:/3rd-lib/zenoh-c`、zenoh-cpp `D:/3rd-lib/zenoh-cpp`、fastcdr / yaml-cpp 走 vcpkg、MVS SDK `C:/Program Files (x86)/MVS/Development`。
+| 模块 | 位置 | 要点 |
+|---|---|---|
+| 构建 / 依赖 | 根 `CMakeLists.txt`、`vcpkg.json` | 子目录按存在性加入；开关 `PV_WITH_{ZENOH,OPENCV,VIDEO,HIK,GTSAM}`；依赖全部走 vcpkg（zenoh 用 `D:/3rd-lib` 预编译，`PV_ZENOH_ROOT`） |
+| `libs/protocol` | `frame_hub.{h,cpp}` | `FramePtr=shared_ptr<const Frame>`；环形 FrameHub（`std::array` 槽 + 每消费者 Cursor，LatestOnly/Sequential） |
+| `libs/wire` | `wire.{h,cpp}` | `PvHeader` + POD（TagObservation/Imu/Odometry/Pose/CameraInfo/H264Segment），`encode*/decode*`，JSON 镜像 |
+| `libs/platform` | `platform.h`、`device_watcher*`、`yaml_json.h` | 线程名 / unixNowNs；USB 热插拔（Win `CM_Register_Notification`、Linux udev）；yaml-cpp → nlohmann |
+| `libs/zenoh_io` | `zenoh_io.{h,cpp}` | pimpl Session/Publisher/Subscriber/Queryable，QoS 预设，matching 订阅者计数，`query()` 支持 payload |
+| `libs/video` | `video_encoder.{h,cpp}` | ffmpeg 编码器（qsv/mf/nvenc/x264），Annex-B → NAL 列表；QSV 必须显式 `forced_idr` |
+| `camera/hik` | `hik_camera.{hpp,cpp}` | `HikCamera : ICamera`，唯一引用 MVS SDK；`CameraClock` 水印锚点 + 漂移拟合 + 锁存降级 |
+| `core/` | `camera/`、`pipeline/`、`pipelines/`、`control/`、`telemetry/`、`discovery/`、`app/` | CameraManager 状态机 + 对账；`IPipeline`/Runner/Registry；Preview（H.264 懒加载 + 叠加层）/ AprilTag（apriltag3/opencv 双后端，IPPE 位姿，协方差）/ Calibration（ChArUco，分箱采图）；ControlThread 命令（含 `calib_*`）；遥测 2 Hz JSON；PTP 监视 |
+| `slam/` | `slam_app.*`、`ekf_localizer.*`、`tag_map.*`、`bounded_queue.h` | 内置误差状态 EKF（IMU 传播 + tag 位姿更新 + 里程计速度观测）、TagMap YAML、`pv/ctrl/slam` 命令、地图原子写 |
+| `server/` | `config_store.*`、`zenoh_bridge.*`、`http_api.*`、`process_supervisor.*` | 配置唯一写者（校验/原子写/历史）；`/api/v1/*` + `/ws`；router 会话 + `pv/server/config/desired` queryable；预览桥（SPS/PPS 前插、按会话独立投递）；Job Object 子进程监管 |
+| `web/` | `index.html`、`style.css`、`app.js` | 纯静态，WebCodecs 预览（avcC），四页：相机 / 标定 / 定位 / 配置 |
+| `tools/` | `hik_probe`、`zenoh_pub_probe`、`preview_probe`、`tag_synth_pub`、`synthetic_camera` | 真机 / 回环冒烟工具 |
 
-## 9. 迁移路线（按序）
+**实测**（Ultra 7 155H，1440×1080@120）：取流 119.8–121 fps；apriltag3 2.0–2.5 ms/帧；QSV 720p30 编码 4.5–5.5 ms/帧；server→core 反拉配置 + 热挂管线闭环；SLAM 合成观测收敛误差 <0.5 mm；浏览器 WebCodecs 出图。
 
-1. `FramePtr` → `shared_ptr<const Frame>`；`FrameRing` → **环形 `FrameHub`**（`std::array` 槽 + 每消费者 Cursor）。
-2. `DeviceRegistry`（`map<sn, DeviceInfo>`）+ `ICamera` + 异常回调重连；`HikCamare` 的 sink 换成 FrameHub，去掉相机层对 Zenoh publisher 的依赖。
-3. **负载实测**（`70-capacity.md` §8）：5 台 120 fps 取流、AprilTag 单帧耗时（155H / Q8B）、QSV/MPP 5 路编码。
-4. `IPipeline` + 注册表 + 线程包装；先做 Preview（H.264 硬编，懒加载）和 AprilTag（发布到 `pv/cameras/{sn}/tags`）。
-5. `idl/upstream` 下载脚本 + `libs/wire`（裸字节 POD）。
-6. SLAM 因子图骨架（GTSAM）：订阅适配 + 队列 + 固定滞后 + 外参在线优化。
-7. 服务后端：HTTP + YAML 配置 + Zenoh router + 静态前端（设备发现 → 添加相机）。
-8. Calibration（ChArUco 内参）+ PTP 多机验证。
+**差距 / v2**：GTSAM 因子图后端（`PV_WITH_GTSAM`，`IEstimator` 接口待抽）、外参在线精修、MJPEG 回退、WS 鉴权、多机 PTP 实测、Radxa Q8B 实测、`core --record` / `slam --replay`。
+
+## 9. 迁移路线（按序；✅ 已完成）
+
+1. ✅ `FramePtr` → `shared_ptr<const Frame>`；环形 `FrameHub`（`std::array` 槽 + 每消费者 Cursor）。
+2. ✅ `DeviceRegistry`（`map<sn, DeviceInfo>`）+ `ICamera` + 异常回调重连；相机层不再依赖 Zenoh。
+3. ⏳ **负载实测**（`70-capacity.md` §8）：5 台 120 fps 取流、QSV 5 路编码——单机已实测，多机待做。
+4. ✅ `IPipeline` + 注册表 + 线程包装；Preview（H.264 硬编，懒加载）与 AprilTag（`pv/cameras/{sn}/tags`）。
+5. ✅ `libs/wire`（裸字节 POD）；`idl/` 源文件按决策 #23 不再需要（手写 POD 即线格式）。
+6. ✅ SLAM v1：内置 EKF（决策 #29）；GTSAM 因子图 + 外参在线优化为 v2。
+7. ✅ 服务后端：HTTP + YAML 配置 + Zenoh router + 静态前端（设备发现 → 添加相机）。
+8. ✅ Calibration（ChArUco 内参）；⏳ PTP 多机验证。
 
 每一步的 PR 拆分与验收标准见 `docs/architecture/60-engineering.md` §8。
 
@@ -283,6 +291,9 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 - 时间锚点必须用曝光结束（水印），用曝光开始（`DeviceTimestamp`）做锚点在 AE 下偏移抖动 p95 劣化到 19 ms。
 - OpenCV 的 AprilTag 字典与官方打印图相差 180°，两库的标签坐标系也差一个 `diag(1,-1,-1)`；混用库与打印图前先按 `apriltag-detection-pose` skill 验证朝向。
 - `#pragma pack` 结构体只用 `memcpy` 访问；ARM 上未对齐访问会崩。
+- **预览解码两个坑**：`PvHeader.flags` 的关键帧位是 `0x04`（bit 0 是小端标记）；`h264_qsv` 不设 `forced_idr=1` 时"关键帧"是非 IDR 切片，WebCodecs 永远起不来。WebCodecs `description` 要 avcC 不是 Annex-B（见 `40-server.md` §10.1）。
+- C++ ranged-for 里 `for (auto &x : obj()["key"])` 会绑定到临时对象的子对象（悬空），先把 json 存到局部变量再遍历。
+- **PowerShell 管道给 `python -` 会把中文变成 `?`**：编辑含中文的源文件一律用编辑工具，不要用 here-string 脚本改写。
 - **预览解码两个坑**：`PvHeader.flags` 的关键帧位是 `0x04`（bit 0 是小端标记）；`h264_qsv` 不设 `forced_idr=1` 时"关键帧"是非 IDR 切片，WebCodecs 永远起不来。WebCodecs `description` 要 avcC 不是 Annex-B（见 `40-server.md` §10.1）。
 - C++ ranged-for 里 `for (auto &x : obj()["key"])` 会绑定到临时对象的子对象（悬空），先把 json 存到局部变量再遍历。
 - Radxa Q8B 上 AprilTag 单核 ~15–22 ms（估算）→ 120 fps 不可能全检，靠 hub 跳帧到 45–65 fps。
