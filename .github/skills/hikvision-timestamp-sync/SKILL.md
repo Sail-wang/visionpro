@@ -1,12 +1,13 @@
 ---
 name: hikvision-timestamp-sync
-description: 处理海康（Hikvision MVS）相机的时标。编辑 publisher/hikcamare.cpp 的时间戳换算、排查时间戳异常、或需要把相机采集时间对齐到主机时间（尤其开自动曝光/水印）时使用。
+description: 处理海康（Hikvision MVS）相机的时标。编辑 publisher/camera/hikcamare.cpp 的时间戳换算、排查时间戳异常、或需要把相机采集时间对齐到主机时间（尤其开自动曝光/水印）时使用。
 ---
 
 # 海康相机时标：换算、水印与主机时间对齐
 
-本仓库（`publisher/hikcamare.cpp`）通过 MVS SDK 取流并把设备时标写入
-`sensor_msgs/Image.header.stamp`。下面全部结论都在实机（USB3 Vision, SN DB0896198,
+本仓库（`publisher/camera/hikcamare.cpp`，时标映射在 `TimestampState`，
+帧交付在 `DeliverFrame`）通过 MVS SDK 取流并把设备时标写入帧元数据/`header.stamp`。
+下面全部结论都在实机（USB3 Vision, SN DB0896198,
 1440×1080 mono8 @30fps, `PayloadSize=1555200`, SuperSpeed）上测过，附数字可作为回归基线。
 
 ## 1. DeviceTimestampIncrement 可能是「tick 频率」，不是 ns/tick
@@ -132,9 +133,10 @@ host_time(dev_t) = dev_t + offset;
 
 ## 8. 相机的其他坑（同一次排查中确认）
 
-- `chUserDefinedName` 未设置时 `userDefinedName()` 为空 ⇒ 生产代码里
-  `header.frame_id` 会是**空字符串**，建议回退到 SN。
-- `PublishFrame` 里的每帧 `printf` 用的是 `#ifdef NDEBUG`，Release 会刷屏；应为 `#ifndef NDEBUG`。
+- `chUserDefinedName` 未设置时 `userDefinedName()` 为空。本分支的 `activate()` 已回退到 SN
+  （`frame_id = cam_name_.empty() ? sn_code_ : cam_name_`），改动这块时别把回退去掉。
+- 帧交付里**不要加每帧 printf**：早期版本在 `PublishFrame` 用了 `#ifdef NDEBUG`（写反了），
+  Release 会刷屏。现在 `DeliverFrame` 无逐帧打印，保持这样。
 - `test/` 在 `.gitignore` 里（本地实验目录）。实验工具不在仓库中，需要时按
   `test/CMakeLists.txt` + `camera_time_sync.cpp` 重建；判据/回归基线见本文各节数字。
 
