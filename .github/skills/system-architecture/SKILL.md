@@ -106,7 +106,7 @@ hub->subscribe(preview_pipeline);    // 槽 B
 - 每相机 ≤3 条管线，通常 1:1。
 - **Preview 管线**：缩放 + JPEG → Zenoh（DROP）。这是 UI 看图像的唯一通道。
 - **Calib 管线**：按需激活（不常驻抢缓存节点），输出 CameraInfo / 外参 → 后端持久化。多相机外参需要"按时间戳对齐的多相机同步抓帧"辅助。
-- **AprilTag 管线**：输出 `pv_msgs/TagObservation[]`，语义类似 SLAM 前端（每帧一组观测，带精确时间戳与 `camera_id`）。
+- **AprilTag 管线**：输出 `pv_msgs/TagObservation[]`，语义类似 SLAM 前端（每帧一组观测，带精确时间戳与 `camera_id`）。选型、参数、坐标约定与 100 fps 性能预算见 `.github/skills/apriltag-detection-pose/SKILL.md`。
 - 控制面：后端下发**期望状态**（SN→名字、分辨率、曝光、管线列表），核心回报**实际状态**（fps、丢帧、in-flight、管线健康）。启动/停止幂等。
 
 ## 4. SLAM 独立进程
@@ -190,6 +190,7 @@ hub->subscribe(preview_pipeline);    // 槽 B
 - `cv::setNumThreads` 必须显式设置，否则每条管线各自拉满 OpenCV 线程池导致超订。
 - `serialize_msg_prefix` 的零拷贝技巧依赖"最后一个成员是空字节序列且位于缓冲末尾"，只对那种消息形状成立，不要盲目推广。
 - CameraInfo 不要和图像同 key 每帧发。
+- OpenCV 的 AprilTag 字典与官方打印图相差 180°，两库的标签坐标系也差一个 `diag(1,-1,-1)`；混用库与打印图前先按 `apriltag-detection-pose` skill 验证朝向。
 
 ## 12. 决策记录
 
