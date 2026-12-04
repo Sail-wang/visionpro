@@ -16,3 +16,6 @@ target_link_libraries(camera_clock_test PRIVATE photonvision_camera)
 
 pv_add_test(camera_manager_test camera_manager_test.cpp)
 target_link_libraries(camera_manager_test PRIVATE photonvision_camera photonvision_discovery)
+
+pv_add_test(zenoh_io_test zenoh_io_test.cpp)
+target_link_libraries(zenoh_io_test PRIVATE photonvision_zenoh_io)

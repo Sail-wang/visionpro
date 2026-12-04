@@ -7,6 +7,7 @@ function(pv_add_test name)
     pv_target_common(${name})
     target_link_libraries(${name} PRIVATE GTest::gtest GTest::gtest_main)
     target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}")
+    copy_runtime_dlls(${name}) # zenohc.dll 等，保证脱离 PATH 也能跑
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
