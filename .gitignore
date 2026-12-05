@@ -4,5 +4,11 @@ example/
 execute/
 vcpkg_installed/
 *.log
+# 运行期配置与状态（由 server 生成，不进仓库）
+config/photonvision.yaml
+config/photonvision.yaml.bak
+config/history/
+config/cache/
+logs/
 
 CMakeUserPresets.json

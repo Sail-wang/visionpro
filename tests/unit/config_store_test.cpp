@@ -35,6 +35,21 @@ TEST(ConfigStoreTest, CreatesDefaultAndRejectsBadRevision)
     EXPECT_EQ(cfg.revision(), 1u);
 }
 
+TEST(ConfigStoreTest, DefaultConfigRoundTripsThroughDisk)
+{
+    // 空的 cameras 数组必须写成 `[]` 而不是 `~`，否则第二次启动会校验失败进只读模式。
+    Tmp t;
+    {
+        ConfigStore cfg(std::string(kTempDir) + "/p.yaml", std::string(kTempDir) + "/history");
+        ASSERT_TRUE(cfg.load().ok());
+    }
+    ConfigStore cfg2(std::string(kTempDir) + "/p.yaml", std::string(kTempDir) + "/history");
+    ASSERT_TRUE(cfg2.load().ok());
+    ASSERT_TRUE(cfg2.json()["cameras"].is_array());
+    EXPECT_TRUE(cfg2.json()["cameras"].empty());
+    EXPECT_FALSE(cfg2.readOnly());
+}
+
 TEST(ConfigStoreTest, ValidatesAndWritesHistory)
 {
     Tmp t;

@@ -23,11 +23,14 @@ namespace pv::server
                 YAML::Node n;
                 if (v.is_object())
                 {
+                    // 必须显式声明类型：默认构造的 Node 是 Null，空对象/空数组会写成 `~`
+                    n = YAML::Node(YAML::NodeType::Map);
                     for (auto it = v.begin(); it != v.end(); ++it)
                         n[it.key()] = conv(it.value());
                 }
                 else if (v.is_array())
                 {
+                    n = YAML::Node(YAML::NodeType::Sequence);
                     for (const auto &e : v)
                         n.push_back(conv(e));
                 }

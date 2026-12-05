@@ -150,8 +150,8 @@ execute/                              (Windows)  /  opt/photonvision/  (Linux)
   [Linux]   依赖走系统 .so，MVS 在 /opt/MVS
 ```
 
-- 所有 DLL 与 exe 同目录（现有 `deploy_to_execute` 已这么做，扩展即可）。
-- 启动：`run.ps1` / `run.sh` 只起 server（server 自己拉 core/slam）。server 默认 `--listen 0.0.0.0:8080`，Zenoh router `tcp/0.0.0.0:7447`。
+- `deploy_to_execute` 只把 exe 复制到 `execute/`；运行期 DLL 仍在 vcpkg（`vcpkg_installed/x64-windows/bin`）与 zenoh-c（`D:/3rd-lib/zenoh-c/bin`，或 `PV_ZENOH_ROOT`）的 bin 目录，靠启动脚本加 PATH / LD_LIBRARY_PATH。
+- 启动：`run.ps1` / `run.sh` 只起 server（server 自己拉 core/slam），并预置上述 DLL 搜索路径与 `--config` / `--web-root` 的绝对路径。server 默认 `--listen 0.0.0.0:8080`，Zenoh router `tcp/0.0.0.0:7447`。
 - 开机自启：Windows 计划任务 / 服务；Linux systemd unit（`After=network-online.target`，PTP 就绪后再起 core）。
 - Radxa：用 sdcard 镜像 + 预编译 deb，`apt install` 部署；ffmpeg/MPP 依赖单独打包。
 
