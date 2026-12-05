@@ -124,14 +124,27 @@ synthetic_camera        (EXE)    tools/（另有 hik_probe / zenoh_pub_probe / p
 
 ### 5.3 编译选项
 
-MSVC：`/W4 /permissive- /utf-8 /Zc:preprocessor`；Release `/O2 /Ob3`。
+MSVC：`/W4 /permissive- /utf-8 /Zc:preprocessor /MP`；Release `/O2 /Ob3`。
 GCC/Clang：`-Wall -Wextra -Wpedantic`；Release `-O3 -march=native`（x86）/ `-O3 -mcpu=cortex-a76`（ARM，Q8B 的 A76 + A55 big.LITTLE 时用 `-mcpu=generic` 并靠线程亲和性）。
 **`/fp:fast` 只给视觉热路径的目标**（`core/pipelines/*`、`libs/video`）；SLAM 数值代码必须 `/fp:precise`（MSVC）/ 默认（GCC）。
 `#pragma pack` 结构体只用 `memcpy` 访问，ARM 上不对齐访问会崩。
 
-### 5.4 预设
+### 5.4 构建加速
 
-`CMakePresets.json`：`windows-release` / `windows-debug` / `linux-release` / `linux-arm64-release`（交叉或原生）。CI 矩阵：Windows + Linux x64 构建 + 单元测试；ARM64 构建只做编译检查（Q8B 实机测）。
+Windows 上默认是单进程构建：`cmake --build` 不传 `/m`，CMake Tools 的 `cmake.parallelJobs` 默认 0 也不会传 `-j`。当前配置：
+
+- **并行**：MSVC 加 `/MP`（工程内多源文件并行）；`windows-base` 构建预设带 `nativeToolOptions: ["/m"]`（工程间并行，MSBuild 用满所有节点）。
+- **不做无谓的重扫**：`VCPKG_APPLOCAL_DEPS=OFF`。vcpkg 的 applocal 步骤每次构建都重新扫描依赖（本机实测约 17 s/次），改由 `copy_runtime_dlls()` 用 `$<TARGET_RUNTIME_DLLS>` 精确复制，未变化时 `copy_if_different` 几乎零成本。
+- **编译器缓存**：`PV_USE_COMPILER_CACHE`（默认 ON）自动查找 `sccache`/`ccache` 并设置 `CMAKE_<LANG>_COMPILER_LAUNCHER`；MSVC 下同时把调试信息改为 `/Z7`（内嵌），让 Debug/RelWithDebInfo 也能命中。**VS 生成器不实现 launcher**（CMake 仅 Makefile/Ninja 支持），所以 Windows 上要对象缓存得换 Ninja 生成器；`linux` 预设本来就是 Ninja，直接生效。
+- vcpkg 依赖走二进制缓存，已装好的包不会重编。
+
+本机实测（22 逻辑核，Release）：全量构建 270 s → 73 s，无改动空转构建 63 s → 7 s。
+
+### 5.5 预设与 IDE
+
+`CMakePresets.json`：`windows`（VS2022 + vcpkg）/ `linux`（Ninja + vcpkg）配置预设，配 `windows-release` / `windows-debug` / `linux-release` 构建与测试预设。CI 矩阵：Windows + Linux x64 构建 + 单元测试；ARM64 构建只做编译检查（Q8B 实机测）。
+
+vcpkg 由 `cmake/vcpkg-toolchain.cmake` 定位：优先读 `VCPKG_ROOT` 环境变量，未设置时回退到本机常见路径（`D:/3rd-lib/vcpkg`、`C:/vcpkg`），所以预设不依赖启动 IDE 时的 shell 环境。VS Code 的 CMake Tools 首次打开工作区时要在状态栏选一次配置预设（`windows`），之后按工作区记住；构建会同时执行 `deploy_to_execute`，若 `execute/` 里的 exe 正在运行，Windows 会锁文件导致复制失败，先停进程再构建。
 
 ## 6. 部署
 

@@ -9,7 +9,8 @@
             "architecture": "x64",
             "binaryDir": "${sourceDir}/build",
             "cacheVariables": {
-                "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+                "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/cmake/vcpkg-toolchain.cmake",
+                "VCPKG_APPLOCAL_DEPS": "OFF"
             },
             "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
         },
@@ -19,15 +20,16 @@
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/build",
             "cacheVariables": {
-                "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+                "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/cmake/vcpkg-toolchain.cmake",
                 "CMAKE_BUILD_TYPE": "Release"
             },
             "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
         }
     ],
     "buildPresets": [
-        { "name": "windows-release", "configurePreset": "windows", "configuration": "Release" },
-        { "name": "windows-debug",   "configurePreset": "windows", "configuration": "Debug" },
+        { "name": "windows-base", "hidden": true, "configurePreset": "windows", "nativeToolOptions": ["/m"] },
+        { "name": "windows-release", "inherits": "windows-base", "configuration": "Release" },
+        { "name": "windows-debug",   "inherits": "windows-base", "configuration": "Debug" },
         { "name": "linux-release",   "configurePreset": "linux" }
     ],
     "testPresets": [
