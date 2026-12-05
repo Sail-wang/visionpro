@@ -123,6 +123,46 @@ namespace pv::wire
         return true;
     }
 
+    std::vector<uint8_t> encodeJpeg(const JpegFrame &frame, const uint8_t *jpeg, size_t size)
+    {
+        JpegFrame h = frame;
+        h.data_size = static_cast<uint32_t>(size);
+        h.header.init(Kind::Jpeg, frame.header.seq, static_cast<uint32_t>((sizeof(JpegFrame) - sizeof(PvHeader)) + size));
+        h.header.flags |= kFlagKeyframe; // 每帧独立可解
+        std::vector<uint8_t> out(sizeof(JpegFrame) + size);
+        std::memcpy(out.data(), &h, sizeof(h));
+        if (size)
+            std::memcpy(out.data() + sizeof(JpegFrame), jpeg, size);
+        return out;
+    }
+
+    bool decodeJpeg(const uint8_t *data, size_t size, JpegFrame &frame, const uint8_t *&jpeg, size_t &jpeg_size,
+                    std::string *err)
+    {
+        if (size < sizeof(JpegFrame))
+        {
+            if (err)
+                *err = "jpeg: payload too short";
+            return false;
+        }
+        std::memcpy(&frame, data, sizeof(JpegFrame));
+        if (!frame.header.validMagic() || frame.header.kind != static_cast<uint8_t>(Kind::Jpeg))
+        {
+            if (err)
+                *err = "jpeg: bad magic/version/kind";
+            return false;
+        }
+        if (frame.data_size > size - sizeof(JpegFrame))
+        {
+            if (err)
+                *err = "jpeg: data exceeds payload";
+            return false;
+        }
+        jpeg = data + sizeof(JpegFrame);
+        jpeg_size = frame.data_size;
+        return true;
+    }
+
     nlohmann::json toJson(const TagObservationArray &hdr, const std::vector<TagObservation> &items)
     {
         nlohmann::json j;

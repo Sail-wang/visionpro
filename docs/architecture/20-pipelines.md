@@ -88,7 +88,7 @@ public:
 - 不允许运行中改 `type`；改 `name` 视为删除 + 新建。
 - 每条管线自己解析 `config`，非法值返回 `Status` 错误，整台相机的对账失败并保留旧配置。
 
-## 2. Preview 管线：H.264 硬件编码，懒加载
+## 2. Preview 管线：MJPEG（默认）/ H.264，懒加载
 
 ### 2.1 定位（回答"preview 的定位很奇怪"）
 
@@ -106,12 +106,12 @@ Preview **不是"看图工具"**，它是：
 |---|---|
 | 输出分辨率 | ≤ 720p（长边 1280），**保持长宽比**：1440×1080 → 1280×960（4:3）；按相机实际宽高比缩放 |
 | 帧率 | 目标 30–60 fps，默认 30；由 `fps` 配置，限速在 `onFrame` 入口 |
-| 编码 | **H.264**，优先硬件：Intel 155H → `h264_qsv`（oneVPL/libmfx）；Windows 备选 `h264_mf`；Radxa Q8B → rockchip MPP（通过 ffmpeg `h264_rkmpp`，需确认 ffmpeg 构建）；全部不可用 → `libx264 -preset ultrafast -tune zerolatency` |
-| 封装 | **Annex-B 裸流**，按 GOP 分段：每段以 SPS/PPS + IDR 开始，段内是 P 帧；每段一个 Zenoh 消息 |
-| GOP | 固定 30 帧（0.5 s @60），订阅者从任意段开始都能在 ≤0.5 s 内出图 |
-| 延迟 | 编码器 `low-latency`：`bframes=0`、`lookahead=0`、`slice` 单片；目标端到端 < 100 ms |
-| 带宽 | 720p30 H.264 ≈ 3–5 Mbit/s / 相机；5 台 ≈ 15–25 Mbit/s |
-| QoS | `congestion=DROP`，`priority=RealTime`；丢一段就等下一段，不重传 |
+| 编码 | `encoding: mjpeg`（默认）→ OpenCV `imencode` JPEG（`quality` 默认 80），每帧独立，丢帧不花屏。`encoding: h264` → 优先硬件：Intel 155H → `h264_qsv`；Windows 备选 `h264_mf`；Radxa Q8B → `h264_rkmpp`；全部不可用 → `libx264 -preset ultrafast -tune zerolatency` |
+| 封装 | mjpeg：`JpegFrame`（PvHeader + JPEG 字节），一帧一个 Zenoh 消息；h264：Annex-B 裸流、每帧一段，IDR 段带 SPS/PPS |
+| GOP | 仅 h264 有意义；固定 30 帧（0.5 s @60），订阅者从最近的 IDR 开始 |
+| 延迟 | 编码器 `low-latency`：`bframes=0`、`lookahead=0`、slice 单片；实测 mjpeg 5–8 ms/帧、h264_qsv ~5–6 ms/帧（960×720） |
+| 带宽 | 720p30：MJPEG q80 ≈ 11–13 Mbit/s / 相机；H.264 ≈ 4–8 Mbit/s / 相机 |
+| QoS | `congestion=DROP`，`priority=RealTime`；MJPEG 丢帧无副作用，H.264 丢帧必须等下一个 IDR |
 | 懒加载 | 订阅者数 0 → 卸载；≥ 1 → 挂载。去抖 1 s |
 
 ### 2.3 编码器抽象
@@ -148,11 +148,11 @@ CameraManager 对账时：
 
 订阅者检测：Zenoh publisher 在声明时会收到 `Z_EVENT_SUBSCRIBER` 通告（zenoh-c 的 `z_publisher_get` / listener），`libs/zenoh_io` 把它封装成 `std::atomic<int> subscriber_count`。如果当前 zenoh 版本不提供，回退到"server 定期发 `preview_want {sn, on}` 控制消息"。
 
-### 2.5 前端如何消费 H.264
+### 2.5 前端如何消费
 
-- 浏览器用 **WebCodecs `VideoDecoder`**（Chrome/Edge 94+，Safari 16.4+）：收 Annex-B NAL，先喂 SPS/PPS 配置（`configure({codec:"avc1.640028"})`），再逐帧 `decode()`。延迟最低。
-- 回退：`mp4box.js` 把 Annex-B 转 fMP4 喂 `MediaSource`，兼容老浏览器。
-- 详见 `40-server.md` §6。
+- **MJPEG（默认）**：`createImageBitmap(new Blob([jpeg], {type:'image/jpeg'}))` → `drawImage`。每帧独立，上一帧没画完就丢，不会花屏；开销主要在上传纹理（960×720 约 1–2 ms）。
+- **H.264（测试项）**：WebCodecs `VideoDecoder`（Chrome/Edge 94+）：收 Annex-B NAL，先喂 SPS/PPS 配置（`configure({codec:"avc1.640028"})`），再逐帧 `decode()`。必须从 IDR 开始、不得缺帧，否则拖影到下一个 IDR。
+- WS 帧里用 1 字节 `mode` 区分两种载荷（0=H264Segment，1=JpegFrame），详见 `40-server.md` §6。
 
 ## 3. AprilTag 管线
 

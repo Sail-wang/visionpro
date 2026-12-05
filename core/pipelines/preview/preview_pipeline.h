@@ -3,7 +3,9 @@
 #define PV_PREVIEW_PIPELINE_H
 
 // ============================================================
-// Preview 管线：缩放到 ≤720p（保长宽比）→ H.264 硬编 → Annex-B → Zenoh。
+// Preview 管线：缩放到 ≤720p（保长宽比）→ 编码 → Zenoh。
+//   * encoding: mjpeg（默认，每帧独立 JPEG，丢帧不会花屏/鬼影）
+//               h264 （硬编，带宽低，但依赖参考链，供测试对比）
 //
 // 懒加载：订阅者数 0 持续 1 s → want_unload（Runner 卸载，释放编码器与 hub 槽）。
 // 标定管线可 InjectOverlay：下一帧编码前把叠加层合成上去（alpha 混合，只在 preview 分辨率）。
@@ -51,6 +53,8 @@ namespace pv::core
     private:
         void checkLazyUnload();
         bool encodeAndPublish(const Frame &frame, bool keyframe);
+        bool encodeJpegAndPublish(const Frame &frame);
+        void compositeOverlayBgr(uint8_t *bgr);
 
         PipelineContext ctx_;
         struct Config
@@ -60,13 +64,18 @@ namespace pv::core
             int bitrate_kbps = 4000;
             int gop = 30;
             bool nv12 = true;
+            std::string encoding = "mjpeg"; // "mjpeg" | "h264"
+            int quality = 80;               // JPEG 质量
             std::vector<std::string> encoders;
         } cfg_;
         int dst_w_ = 0, dst_h_ = 0;
         std::string key_;
         std::string key_info_;
+        bool mjpeg_ = true;
         std::unique_ptr<video::IVideoEncoder> encoder_;
         std::vector<uint8_t> yuv_;
+        std::vector<uint8_t> bgr_;
+        std::vector<uint8_t> jpeg_;
         std::vector<std::vector<uint8_t>> nalus_;
         std::vector<uint8_t> segment_;
         uint64_t seq_ = 0;

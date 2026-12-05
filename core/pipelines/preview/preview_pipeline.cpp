@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstring>
 
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+
 #include "libs/video/video_encoder.h"
 #include "libs/wire/wire.h"
 
@@ -35,10 +38,17 @@ namespace pv::core
         cfg_.bitrate_kbps = c.value("bitrate_kbps", 4000);
         cfg_.gop = c.value("gop", 30);
         cfg_.nv12 = c.value("nv12", true);
-        if (c.contains("encoder") && c["encoder"].is_array())
+        cfg_.quality = c.value("quality", 80);
+        cfg_.encoding = c.value("encoding", "mjpeg");
+        if (cfg_.encoding == "jpg")
+            cfg_.encoding = "mjpeg";
+        if (cfg_.encoding != "mjpeg" && cfg_.encoding != "h264")
+            return Status::error(1, "unknown preview encoding: " + cfg_.encoding + " (mjpeg|h264)");
+        mjpeg_ = cfg_.encoding == "mjpeg";
+        if (!mjpeg_ && c.contains("encoder") && c["encoder"].is_array())
             for (const auto &e : c["encoder"])
                 cfg_.encoders.push_back(e.get<std::string>());
-        if (cfg_.encoders.empty())
+        if (!mjpeg_ && cfg_.encoders.empty())
             cfg_.encoders = video::defaultEncoderPreference();
 
         key_ = "pv/cameras/" + ctx.serial + "/preview";
@@ -95,41 +105,45 @@ namespace pv::core
         {
             fitSize(static_cast<int>(m.width), static_cast<int>(m.height), std::min(cfg_.max_width, kMaxWidth), kMaxHeight,
                     dst_w_, dst_h_);
-            video::EncoderConfig ec;
-            ec.width = dst_w_;
-            ec.height = dst_h_;
-            ec.fps = cfg_.fps;
-            ec.bitrate_kbps = cfg_.bitrate_kbps;
-            ec.gop = cfg_.gop;
-            ec.pixel_format = cfg_.nv12 ? "nv12" : "yuv420p";
-            std::vector<std::pair<std::string, std::string>> tried;
-            encoder_ = video::makeEncoder(&tried);
-            Status st = encoder_->open(ec, cfg_.encoders);
-            if (!st.ok())
+            if (!mjpeg_)
             {
-                encoder_.reset();
+                video::EncoderConfig ec;
+                ec.width = dst_w_;
+                ec.height = dst_h_;
+                ec.fps = cfg_.fps;
+                ec.bitrate_kbps = cfg_.bitrate_kbps;
+                ec.gop = cfg_.gop;
+                ec.pixel_format = cfg_.nv12 ? "nv12" : "yuv420p";
+                std::vector<std::pair<std::string, std::string>> tried;
+                encoder_ = video::makeEncoder(&tried);
+                Status st = encoder_->open(ec, cfg_.encoders);
+                if (!st.ok())
                 {
-                    std::lock_guard<std::mutex> lk(stats_mtx_);
-                    ++stats_.errors;
+                    encoder_.reset();
+                    {
+                        std::lock_guard<std::mutex> lk(stats_mtx_);
+                        ++stats_.errors;
+                    }
+                    if (ctx_.log)
+                        ctx_.log("error", "preview: no encoder available");
+                    return;
                 }
-                if (ctx_.log)
-                    ctx_.log("error", "preview: no encoder available");
-                return;
             }
             if (ctx_.log)
-                ctx_.log("info", "preview: encoder " + encoder_->backendName() + " " + std::to_string(dst_w_) + "x" +
-                                     std::to_string(dst_h_));
-            // 预览参数镜像给前端（WebCodecs 配置）
+                ctx_.log("info", "preview: " + cfg_.encoding + " " + (mjpeg_ ? std::string("jpeg") : encoder_->backendName()) +
+                                     " " + std::to_string(dst_w_) + "x" + std::to_string(dst_h_));
+            // 预览参数镜像给前端（WebCodecs 配置 / mode）
             if (ctx_.publishJson)
                 ctx_.publishJson(key_info_, {{"sn", ctx_.serial},
                                              {"width", dst_w_},
                                              {"height", dst_h_},
                                              {"fps", cfg_.fps},
-                                             {"codec", "avc1.640028"},
-                                             {"encoder", encoder_->backendName()}});
+                                             {"mode", cfg_.encoding},
+                                             {"codec", mjpeg_ ? "mjpeg" : "avc1.640028"},
+                                             {"encoder", mjpeg_ ? "jpeg" : encoder_->backendName()}});
         }
 
-        const bool keyframe = needs_keyframe_ || (frame_pts_ % cfg_.gop == 0);
+        const bool keyframe = mjpeg_ || needs_keyframe_ || (frame_pts_ % cfg_.gop == 0);
         if (encodeAndPublish(frame, keyframe))
         {
             needs_keyframe_ = false;
@@ -156,6 +170,8 @@ namespace pv::core
 
     bool PreviewPipeline::encodeAndPublish(const Frame &frame, bool keyframe)
     {
+        if (mjpeg_)
+            return encodeJpegAndPublish(frame);
         if (!encoder_)
             return false;
         // 像素格式转换（管线线程内）
@@ -219,6 +235,60 @@ namespace pv::core
         if (encoder_)
             encoder_->flush(nalus_);
         encoder_.reset();
+    }
+
+    bool PreviewPipeline::encodeJpegAndPublish(const Frame &frame)
+    {
+        if (!video::convertToBgr(frame, dst_w_, dst_h_, bgr_).ok())
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            ++stats_.errors;
+            return false;
+        }
+        compositeOverlayBgr(bgr_.data());
+
+        const cv::Mat img(dst_h_, dst_w_, CV_8UC3, bgr_.data());
+        jpeg_.clear();
+        if (!cv::imencode(".jpg", img, jpeg_, {cv::IMWRITE_JPEG_QUALITY, cfg_.quality}) || jpeg_.empty())
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            ++stats_.errors;
+            return false;
+        }
+
+        wire::JpegFrame jf{};
+        jf.stamp_ns = static_cast<int64_t>(frame.meta().device_ts_ns);
+        jf.width = static_cast<uint16_t>(dst_w_);
+        jf.height = static_cast<uint16_t>(dst_h_);
+        jf.header.seq = seq_++;
+        segment_ = wire::encodeJpeg(jf, jpeg_.data(), jpeg_.size());
+        const bool ok = ctx_.publish && ctx_.publish(key_, segment_.data(), segment_.size(), PublishQos::RealTimeDrop);
+        if (ok)
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            ++stats_.frames;
+            stats_.bytes_out += segment_.size();
+            stats_.backend = "jpeg";
+        }
+        return ok;
+    }
+
+    void PreviewPipeline::compositeOverlayBgr(uint8_t *bgr)
+    {
+        std::lock_guard<std::mutex> lk(overlay_mtx_);
+        if (overlay_bgra_.empty() || overlay_w_ != dst_w_ || overlay_h_ != dst_h_)
+            return;
+        for (int y = 0; y < dst_h_; ++y)
+            for (int x = 0; x < dst_w_; ++x)
+            {
+                const uint8_t *px = &overlay_bgra_[(static_cast<size_t>(y) * dst_w_ + x) * 4];
+                if (px[3] <= 128)
+                    continue;
+                uint8_t *d = bgr + (static_cast<size_t>(y) * dst_w_ + x) * 3;
+                d[0] = px[0];
+                d[1] = px[1];
+                d[2] = px[2];
+            }
     }
 
     PipelineStats PreviewPipeline::stats() const

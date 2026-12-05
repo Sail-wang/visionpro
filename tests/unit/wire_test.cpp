@@ -48,6 +48,8 @@ TEST(WireTest, LayoutSizes)
     EXPECT_EQ(sizeof(TagObservation), 220u);
     EXPECT_EQ(sizeof(TagObservationArray), 20u + 52u);
     EXPECT_EQ(sizeof(H264Segment), 20u + 8u + 32u + 8u);
+    EXPECT_EQ(sizeof(JpegFrame), 20u + 8u + 4u + 4u);
+    EXPECT_EQ(offsetof(JpegFrame, data_size), 32u);
     EXPECT_EQ(offsetof(TagObservationArray, stamp_ns), 20u);
     EXPECT_EQ(offsetof(TagObservationArray, serial), 28u);
     EXPECT_EQ(offsetof(TagObservationArray, count), 60u);
@@ -154,6 +156,36 @@ TEST(WireTest, H264SegmentRoundTrip)
     EXPECT_EQ(n2[2], nalus[2]);
 
     EXPECT_FALSE(decodeH264(bytes.data(), bytes.size() - 3, s2, n2, &err));
+}
+
+TEST(WireTest, JpegFrameRoundTrip)
+{
+    JpegFrame f{};
+    f.stamp_ns = 4242;
+    f.width = 960;
+    f.height = 720;
+    f.header.seq = 9;
+    const std::vector<uint8_t> jpeg = {0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9};
+    const auto bytes = encodeJpeg(f, jpeg.data(), jpeg.size());
+    ASSERT_EQ(bytes.size(), sizeof(JpegFrame) + jpeg.size());
+
+    JpegFrame f2{};
+    const uint8_t *out = nullptr;
+    size_t out_size = 0;
+    std::string err;
+    ASSERT_TRUE(decodeJpeg(bytes.data(), bytes.size(), f2, out, out_size, &err)) << err;
+    EXPECT_EQ(f2.header.seq, 9u);
+    EXPECT_EQ(f2.width, 960u);
+    EXPECT_EQ(f2.height, 720u);
+    EXPECT_EQ(f2.stamp_ns, 4242);
+    EXPECT_TRUE(f2.header.flags & kFlagKeyframe); // 每个 JPEG 都是关键帧
+    ASSERT_EQ(out_size, jpeg.size());
+    EXPECT_EQ(std::vector<uint8_t>(out, out + out_size), jpeg);
+    // 被截断 / kind 不对都要拒绝
+    EXPECT_FALSE(decodeJpeg(bytes.data(), sizeof(JpegFrame) - 1, f2, out, out_size, &err));
+    H264Segment hs{};
+    std::vector<std::vector<uint8_t>> nalus;
+    EXPECT_FALSE(decodeH264(bytes.data(), bytes.size(), hs, nalus, &err)); // kind 是 Jpeg
 }
 
 TEST(WireTest, GoldenBytes)

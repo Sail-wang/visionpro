@@ -31,7 +31,7 @@ endif()
 # 第三方依赖（vcpkg 清单模式；zenoh 用预编译包）
 # ============================================================
 if(PV_WITH_OPENCV)
-    find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d aruco)
+    find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d aruco imgcodecs)
     if(PV_WITH_OPENCV) # apriltag 随 OpenCV 一起由 vcpkg 提供
         find_package(apriltag CONFIG REQUIRED)
     endif()

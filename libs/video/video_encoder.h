@@ -68,6 +68,9 @@ namespace pv::video
     // 目标宽高必须为偶数。输出缓冲由调用方提供（大小 = w*h*3/2）。
     Status convertToYuv(const Frame &frame, int dst_w, int dst_h, bool nv12, std::vector<uint8_t> &out);
 
+    // 转成紧密排列的 BGR24（MJPEG 预览用）。输出缓冲大小 = w*h*3，行距 = w*3。
+    Status convertToBgr(const Frame &frame, int dst_w, int dst_h, std::vector<uint8_t> &out);
+
     // 工具：列出当前 ffmpeg 构建里可用的 H.264 编码器名（诊断 / 配置校验）
     std::vector<std::string> availableH264Encoders();
 } // namespace pv::video

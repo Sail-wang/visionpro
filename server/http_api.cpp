@@ -395,7 +395,8 @@ namespace pv::server
         if (root.empty())
             root = (fs::current_path() / "web").string();
         if (fs::exists(root))
-            s.set_mount_point("/", root);
+            // 静态资源必须重新校验：否则升级后浏览器会继续跑旧 app.js（旧二进制布局直接解析失败）
+            s.set_mount_point("/", root, httplib::Headers{{"Cache-Control", "no-cache"}});
         else
             s.Get("/", [](const httplib::Request &, httplib::Response &res) {
                 res.set_content("<html><body><h3>photonvision+ server</h3><p>web/ not found; API under /api/v1/</p></body></html>",
@@ -489,7 +490,10 @@ namespace pv::server
         int64_t last_state_ns = 0;
         while (!stop_.load())
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // 5 ms 轮询：预览段一到就转发。原先 100 ms 只在每个 tick 取"最新一段"，
+            // 30/60 fps 的流会被抽成 ≤10 fps，且丢掉中间的 P 帧 → H.264 参考链断裂，
+            // 画面出现"动态鬼影"直到下一个 IDR。
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             if (stop_.load())
                 break;
             const int64_t now = static_cast<int64_t>(platform::unixNowNs());
@@ -513,25 +517,41 @@ namespace pv::server
                         if (s.topics.count("pose")) s.ws->send(pose);
                     }
             }
-            // previews：每 sn 最新段，不排队
+            // previews：按游标顺序送，保证每个 delta 的参考帧都发过
             for (const auto &[k, s] : snap)
             {
-                if (!s.ws || !s.ws->is_open()) continue;
+                if (!s.ws || !s.ws->is_open() || s.previews.empty()) continue;
+                std::map<std::string, uint64_t> advanced;
                 for (const auto &sn : s.previews)
                 {
-                    PreviewFrame f;
-                    uint64_t &seen = sessions_[k].seen_seq[sn];
-                    if (!zenoh_.peekPreview(sn, f, seen))
+                    const auto it = s.seen_seq.find(sn);
+                    uint64_t cursor = it == s.seen_seq.end() ? ZenohBridge::kNoSeq : it->second;
+                    std::vector<PreviewFrame> frames;
+                    if (!zenoh_.readPreview(sn, cursor, frames, 8))
                         continue;
-                    std::string bin;
-                    bin.push_back(static_cast<char>(sn.size()));
-                    bin += sn;
-                    uint64_t st = static_cast<uint64_t>(f.stamp_ns);
-                    bin.append(reinterpret_cast<const char *>(&st), 8);
-                    uint32_t flags = (f.keyframe ? 1u : 0u);
-                    bin.append(reinterpret_cast<const char *>(&flags), 4);
-                    bin.append(reinterpret_cast<const char *>(f.bytes.data()), f.bytes.size());
-                    s.ws->send(bin.data(), bin.size()); // 二进制帧（send(string) 会发文本帧）
+                    for (const auto &f : frames)
+                    {
+                        std::string bin;
+                        bin.push_back(static_cast<char>(sn.size()));
+                        bin += sn;
+                        uint64_t st = static_cast<uint64_t>(f.stamp_ns);
+                        bin.append(reinterpret_cast<const char *>(&st), 8);
+                        uint32_t flags = (f.keyframe ? 1u : 0u);
+                        bin.append(reinterpret_cast<const char *>(&flags), 4);
+                        bin.push_back(static_cast<char>(f.jpeg ? 1 : 0)); // 0=H264Segment, 1=JpegFrame
+                        bin.append(reinterpret_cast<const char *>(f.bytes.data()), f.bytes.size());
+                        if (!s.ws->send(bin.data(), bin.size()))
+                            break; // 连接已断，下一轮 wsLoop 会清掉会话
+                    }
+                    advanced[sn] = cursor;
+                }
+                if (!advanced.empty())
+                {
+                    std::lock_guard<std::mutex> lk(ws_mtx_);
+                    auto it = sessions_.find(k);
+                    if (it != sessions_.end())
+                        for (const auto &[sn, cur] : advanced)
+                            it->second.seen_seq[sn] = cur;
                 }
             }
         }

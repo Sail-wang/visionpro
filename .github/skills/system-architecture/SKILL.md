@@ -1,6 +1,6 @@
 ---
 name: system-architecture
-description: photonvision+ 的系统设计：三进程架构（视觉核心 / SLAM / 服务后端）、环形 FrameHub 帧所有权模型、相机序列号主键与重连、Zenoh 裸字节载荷与 QoS、H.264 懒加载预览、因子图 SLAM、PTP 时间域、5×1440×1080@120 负载预算（Radxa Q8B / Ultra 7 155H）、迁移路线与已知坑。在实现或修改相机层、管线、SLAM、服务后端、消息层之前加载；改动架构后必须同步更新本文。
+description: photonvision+ 的系统设计：三进程架构（视觉核心 / SLAM / 服务后端）、环形 FrameHub 帧所有权模型、相机序列号主键与重连、Zenoh 裸字节载荷与 QoS、MJPEG/H.264 懒加载预览、因子图 SLAM、PTP 时间域、5×1440×1080@120 负载预算（Radxa Q8B / Ultra 7 155H）、迁移路线与已知坑。在实现或修改相机层、管线、SLAM、服务后端、消息层之前加载；改动架构后必须同步更新本文。
 ---
 
 # photonvision+ 系统架构
@@ -17,7 +17,7 @@ description: photonvision+ 的系统设计：三进程架构（视觉核心 / SL
 |---|---|
 | [README.md](../../../docs/architecture/README.md) | 目录结构、进程/线程总表、里程碑 |
 | [10-vision-core.md](../../../docs/architecture/10-vision-core.md) | core：ICamera、CameraManager 对账、FrameHub、CameraClock、控制面、遥测 |
-| [20-pipelines.md](../../../docs/architecture/20-pipelines.md) | 管线框架、Preview（H.264 懒加载）/ AprilTag / Calibration（ChArUco 内参） |
+| [20-pipelines.md](../../../docs/architecture/20-pipelines.md) | 管线框架、Preview（MJPEG 默认 / H.264 懒加载）/ AprilTag / Calibration（ChArUco 内参） |
 | [30-slam.md](../../../docs/architecture/30-slam.md) | slam：适配器、队列、时间模型、EKF/固定滞后、地图 |
 | [40-server.md](../../../docs/architecture/40-server.md) | server：REST/WS API、配置存储、进程编排、预览转发 |
 | [50-messages.md](../../../docs/architecture/50-messages.md) | `idl/`、代码生成、POD 线格式、演进规则 |
@@ -50,7 +50,7 @@ description: photonvision+ 的系统设计：三进程架构（视觉核心 / SL
 
 ```
 ┌──────────────────────── 浏览器 ────────────────────────┐
-│ 配置 / 实时预览(H.264 via WebCodecs) / 标定向导 / SLAM 3D 视图 │
+│ 配置 / 实时预览(MJPEG；H.264 via WebCodecs) / 标定向导 / SLAM 3D 视图 │
 └──────────────▲─────────────────────────▲──────────────┘
        HTTP    │              WebSocket   │ 预览、位姿、状态
 ┌──────────────┴─────────────────────────┴──────────────┐
@@ -64,7 +64,7 @@ description: photonvision+ 的系统设计：三进程架构（视觉核心 / SL
 │   HikCamare(RAII) → PixelLease          ▲
 │        │ 扇出 ≤3（共享所有权）           │ TagObservation[]（每相机）
 │   Pipeline: AprilTag ──────────────────┘
-│             Calib(内参) / Preview(缩放+H.264 硬编 → Zenoh，懒加载)
+│             Calib(内参) / Preview(缩放+MJPEG/H.264 → Zenoh，懒加载)
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -92,7 +92,7 @@ description: photonvision+ 的系统设计：三进程架构（视觉核心 / SL
 | AprilTag 管线 → SLAM | id / 角点 / 位姿 / 协方差 | ~220 B × tag 数 × 120 /s / 相机 | Zenoh（裸字节，DROP） |
 | IMU → SLAM | 角速度 / 加速度 | ~50 B × 200–1000 /s | Zenoh（BLOCK） |
 | SLAM → 后端 / UI | 位姿、地图增量 | KB/s | Zenoh |
-| 核心 → 后端预览 | **H.264**（720p ≤60 fps） | 2–6 Mbit/s / 相机 | Zenoh（DROP），**懒加载**：无订阅者时管线卸载 |
+| 核心 → 后端预览 | **MJPEG**（默认，720p ≤60 fps）/ H.264 | 11–13 Mbit/s（MJPEG，可直接丢帧）/ 4–8 Mbit/s（H.264）| Zenoh（DROP），**懒加载**：无订阅者时管线卸载 |
 | 后端 ↔ 核心 / SLAM | 配置 / 命令 / 状态 | KB/s | Zenoh query + 状态 topic（JSON，给前端/人看） |
 
 ### 1.1 Zenoh 载荷与 QoS 原则
@@ -103,7 +103,7 @@ description: photonvision+ 的系统设计：三进程架构（视觉核心 / SL
 
   | 档 | 用于 | Zenoh 设置 | 理由 |
   |---|---|---|---|
-  | **最新帧语义** | preview H.264、tag 观测、状态快照 | `congestion=DROP`，`priority=RealTime`（preview）/`Data`（状态） | 旧数据没有价值，堵住不如丢 |
+  | **最新帧语义** | preview（MJPEG/JPEG 可直接丢；H.264 必须连续）、tag 观测、状态快照 | `congestion=DROP`，`priority=RealTime`（preview）/`Data`（状态） | 旧数据没有价值，堵住不如丢 |
   | **不可丢** | IMU、里程计、配置下发 | `congestion=BLOCK`，`priority=Data` | 积分/配置需要连续性；生产者会背压 |
   | 请求/响应 | 命令、拉取配置、拉取地图 | query（自带可靠） | 天然一对一、可超时 |
 
@@ -153,20 +153,19 @@ pv::FrameHub::Cursor b(hub, pv::FrameHub::Cursor::Mode::LatestOnly);   // 给 pr
 - **编译期注册表** `map<string, PipelineFactory>`：新管线 = 实现类 + 一行注册。接口保持窄（不跨边界传 STL），将来真要 DLL 插件再加 `extern "C"` 工厂；单进程多线程下 DLL 收益小、ABI 风险大。
 - **运行时开销最小化**：分辨率、裁剪、缩放目标、编码参数等在 `configure()` 时一次算好（LUT、`cv::Mat` 头、ROI）；`onFrame()` 内不做字符串比较、不分配堆内存、不查配置。
 - 每相机 ≤3 条管线，通常 1:1。
-- **Preview 管线**：缩放到 ≤720p（保持长宽比）→ **H.264 硬件编码**（见 §3.1）→ Zenoh。**懒加载**：没有订阅者时管线自动卸载（释放编码器与 hub 槽），有订阅者时再挂载。
+- **Preview 管线**：缩放到 ≤720p（保持长宽比）→ **MJPEG（默认）/ H.264（可选）** 编码（见 §3.1）→ Zenoh。**懒加载**：没有订阅者时管线自动卸载（释放编码器与 hub 槽），有订阅者时再挂载。
 - **Calib 管线**：只管**内参**（ChArUco），按需激活，输出 CameraInfo → server 持久化。**外参不在这里做**：见 §4.1。
 - **AprilTag 管线**：输出 `pv_msgs/TagObservation[]` 到**带相机序列号的话题** `pv/cameras/{sn}/tags`，语义类似 SLAM 前端（每帧一组观测，带精确时间戳）。选型、参数、坐标约定与 100 fps 性能预算见 `apriltag-detection-pose` skill。
 - 控制面：后端下发**期望状态**（SN→名字、分辨率、曝光、管线列表），核心回报**实际状态**（fps、丢帧、in-flight、管线健康）。启动/停止幂等。
 
-### 3.1 Preview：H.264 直通 Zenoh
+### 3.1 Preview：MJPEG 默认 / H.264 可选
 
-- 编码器：**优先平台硬件**。x86/Intel 155H → `h264_qsv`（libmfx/oneVPL）；Windows 也可 `h264_mf`；ARM/Radxa → rockchip MPP / V4L2；全部失败再回退 `libx264`（`preset=ultrafast`）。本机 ffmpeg 8.0.1 已带 `h264_qsv / h264_mf / h264_nvenc / libx264`。
-- 封装：**Annex-B 裸流分段**（每个关键帧起一个段），每段是一个 Zenoh payload：`PvHeader(kind=H264, flags: keyframe)` + NAL 单元。不要 MP4（需要 moov，无法流式）。
-- 浏览器端用 **WebCodecs `VideoDecoder`**（Chrome/Edge 94+）解 Annex-B，或 `mp4box.js` 转 fMP4 喂 `MSE`；WebCodecs 延迟最低（<50 ms）。详见 `docs/architecture/40-server.md` §6。
-- GOP：固定 30 帧（0.5 s @60fps），便于订阅者从任意关键帧进入。
-- 延迟：编码器 `low-latency` 模式（QSV `lookahead=0`、`bframes=0`、`gop=30`）；目标端到端 <100 ms。
-- 带宽：720p60 H.264 4–8 Mbit/s / 相机，5 台 20–40 Mbit/s，千兆网无压力。
+- **`encoding: mjpeg`（默认）**：core 用 OpenCV `imencode` 直接出 JPEG（`quality` 默认 80，960×720 约 45–55 KB/帧、5–8 ms），发布 `JpegFrame`（`PvHeader(kind=Jpeg)` + JPEG 字节）到 `pv/cameras/{sn}/preview`。浏览器 `createImageBitmap` 直接画。**每帧独立，丢帧不花屏**，这是预览的主路径。
+- **`encoding: h264`（低带宽/测试项）**：优先平台硬件。x86/Intel 155H → `h264_qsv`（libmfx/oneVPL）；Windows 也可 `h264_mf`；ARM/Radxa → rockchip MPP / V4L2；全部失败再回退 `libx264`（`preset=ultrafast`）。本机 ffmpeg 8.0.1 已带 `h264_qsv / h264_mf / h264_nvenc / libx264`。封装为 Annex-B 每帧一段（IDR 段带 SPS/PPS），浏览器用 WebCodecs `VideoDecoder` 解。GOP 30 帧，端到端目标 <100 ms。
+- **H.264 的硬约束**：server 必须按 `seq` 连续转发；新订阅者从**最近**的 IDR 开始；一旦缺口就跳到下一个 IDR。`broadcastThread` 用 5 ms 轮询 + 每会话游标，禁止"每 tick 只取最新一段"（会把 60 fps 抽成 10 fps，并让 P 帧失去参考 → 动态鬼影）。
+- 带宽：720p30 MJPEG ≈ 11–13 Mbit/s / 相机（5 台约 60 Mbit/s）；H.264 4–8 Mbit/s / 相机。
 - 订阅者检测：Zenoh `Subscriber` 声明时发布端可收到 `Z_EVENT_SUBSCRIBER` 通告；Preview 管线据此决定启停（去抖 1 s，避免抖动）。
+- WS 二进制帧带 1 字节 `mode`（0=H264Segment，1=JpegFrame），详见 `docs/architecture/40-server.md` §6。
 
 ## 4. SLAM 独立进程
 
@@ -196,7 +195,7 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 
 | Key | 类型 | 方向 | 频率 / 大小 | QoS | 备注 |
 |---|---|---|---|---|---|
-| `pv/cameras/{sn}/preview` | H.264 Annex-B 段（`PvHeader` + NAL） | core → any | ≤60 Hz, 720p, 4–8 Mbit/s | DROP, RealTime | 懒加载，无订阅者时管线卸载 |
+| `pv/cameras/{sn}/preview` | JpegFrame（kind=Jpeg）或 H.264 Annex-B 段（PvHeader + NAL） | core → any | ≤60 Hz, 720p | DROP, RealTime | 懒加载，无订阅者时管线卸载 |
 | `pv/cameras/{sn}/tags` | `TagObservationArray`（裸 POD） | core → any | ≤120 Hz, ~220 B × tags | DROP, Data | SLAM 与其他机器都订阅 |
 | `pv/cameras/{sn}/info` | `CameraInfo`（裸 POD）+ JSON 镜像 | core → any | 变更时 + queryable | 可靠 | 内参、时钟状态 |
 | `pv/slam/in/imu` | `Imu`（裸 POD） | driver → slam | 200–1000 Hz | **BLOCK** | 积分需要连续性 |
@@ -246,22 +245,22 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 | `libs/zenoh_io` | `zenoh_io.{h,cpp}` | pimpl Session/Publisher/Subscriber/Queryable，QoS 预设，matching 订阅者计数，`query()` 支持 payload |
 | `libs/video` | `video_encoder.{h,cpp}` | ffmpeg 编码器（qsv/mf/nvenc/x264），Annex-B → NAL 列表；QSV 必须显式 `forced_idr` |
 | `camera/hik` | `hik_camera.{hpp,cpp}` | `HikCamera : ICamera`，唯一引用 MVS SDK；`CameraClock` 水印锚点 + 漂移拟合 + 锁存降级 |
-| `core/` | `camera/`、`pipeline/`、`pipelines/`、`control/`、`telemetry/`、`discovery/`、`app/` | CameraManager 状态机 + 对账；`IPipeline`/Runner/Registry；Preview（H.264 懒加载 + 叠加层）/ AprilTag（apriltag3/opencv 双后端，IPPE 位姿，协方差）/ Calibration（ChArUco，分箱采图）；ControlThread 命令（含 `calib_*`）；遥测 2 Hz JSON；PTP 监视 |
+| `core/` | `camera/`、`pipeline/`、`pipelines/`、`control/`、`telemetry/`、`discovery/`、`app/` | CameraManager 状态机 + 对账；`IPipeline`/Runner/Registry；Preview（MJPEG/H.264 懒加载 + 叠加层）/ AprilTag（apriltag3/opencv 双后端，IPPE 位姿，协方差）/ Calibration（ChArUco，分箱采图）；ControlThread 命令（含 `calib_*`）；遥测 2 Hz JSON；PTP 监视 |
 | `slam/` | `slam_app.*`、`ekf_localizer.*`、`tag_map.*`、`bounded_queue.h` | 内置误差状态 EKF（IMU 传播 + tag 位姿更新 + 里程计速度观测）、TagMap YAML、`pv/ctrl/slam` 命令、地图原子写 |
 | `server/` | `config_store.*`、`zenoh_bridge.*`、`http_api.*`、`process_supervisor.*` | 配置唯一写者（校验/原子写/历史）；`/api/v1/*` + `/ws`；router 会话 + `pv/server/config/desired` queryable；预览桥（SPS/PPS 前插、按会话独立投递）；Job Object 子进程监管 |
-| `web/` | `index.html`、`style.css`、`app.js` | 纯静态，WebCodecs 预览（avcC），四页：相机 / 标定 / 定位 / 配置 |
+| `web/` | `index.html`、`style.css`、`app.js` | 纯静态，MJPEG 预览（默认）/ WebCodecs H.264（avcC），四页：相机 / 标定 / 定位 / 配置 |
 | `tools/` | `hik_probe`、`zenoh_pub_probe`、`preview_probe`、`tag_synth_pub`、`synthetic_camera` | 真机 / 回环冒烟工具 |
 
 **实测**（Ultra 7 155H，1440×1080@120）：取流 119.8–121 fps；apriltag3 2.0–2.5 ms/帧；QSV 720p30 编码 4.5–5.5 ms/帧；server→core 反拉配置 + 热挂管线闭环；SLAM 合成观测收敛误差 <0.5 mm；浏览器 WebCodecs 出图。
 
-**差距 / v2**：GTSAM 因子图后端（`PV_WITH_GTSAM`，`IEstimator` 接口待抽）、外参在线精修、MJPEG 回退、WS 鉴权、多机 PTP 实测、Radxa Q8B 实测、`core --record` / `slam --replay`。
+**差距 / v2**：GTSAM 因子图后端（`PV_WITH_GTSAM`，`IEstimator` 接口待抽）、外参在线精修、WS 鉴权、多机 PTP 实测、Radxa Q8B 实测、`core --record` / `slam --replay`。
 
 ## 9. 迁移路线（按序；✅ 已完成）
 
 1. ✅ `FramePtr` → `shared_ptr<const Frame>`；环形 `FrameHub`（`std::array` 槽 + 每消费者 Cursor）。
 2. ✅ `DeviceRegistry`（`map<sn, DeviceInfo>`）+ `ICamera` + 异常回调重连；相机层不再依赖 Zenoh。
 3. ⏳ **负载实测**（`70-capacity.md` §8）：5 台 120 fps 取流、QSV 5 路编码——单机已实测，多机待做。
-4. ✅ `IPipeline` + 注册表 + 线程包装；Preview（H.264 硬编，懒加载）与 AprilTag（`pv/cameras/{sn}/tags`）。
+4. ✅ `IPipeline` + 注册表 + 线程包装；Preview（MJPEG 默认 / H.264 硬编，懒加载）与 AprilTag（`pv/cameras/{sn}/tags`）。
 5. ✅ `libs/wire`（裸字节 POD）；`idl/` 源文件按决策 #23 不再需要（手写 POD 即线格式）。
 6. ✅ SLAM v1：内置 EKF（决策 #29）；GTSAM 因子图 + 外参在线优化为 v2。
 7. ✅ 服务后端：HTTP + YAML 配置 + Zenoh router + 静态前端（设备发现 → 添加相机）。
@@ -291,11 +290,9 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 - 时间锚点必须用曝光结束（水印），用曝光开始（`DeviceTimestamp`）做锚点在 AE 下偏移抖动 p95 劣化到 19 ms。
 - OpenCV 的 AprilTag 字典与官方打印图相差 180°，两库的标签坐标系也差一个 `diag(1,-1,-1)`；混用库与打印图前先按 `apriltag-detection-pose` skill 验证朝向。
 - `#pragma pack` 结构体只用 `memcpy` 访问；ARM 上未对齐访问会崩。
-- **预览解码两个坑**：`PvHeader.flags` 的关键帧位是 `0x04`（bit 0 是小端标记）；`h264_qsv` 不设 `forced_idr=1` 时"关键帧"是非 IDR 切片，WebCodecs 永远起不来。WebCodecs `description` 要 avcC 不是 Annex-B（见 `40-server.md` §10.1）。
+- **预览两个坑**：① server 不能"每 tick 只转发最新一段"——100 ms 轮询会把 30/60 fps 抽成 ≤10 fps，被抽掉的 P 帧让后续帧失去参考，动态拖影到下一个 IDR；必须按 seq 逐段转发，落后时跳**最近**的 IDR。② H.264 的关键帧位是 `0x04`（bit 0 是小端标记）；`h264_qsv` 不设 `forced_idr=1` 时"关键帧"是非 IDR 切片，WebCodecs 永远起不来；WebCodecs `description` 要 avcC 不是 Annex-B（见 `40-server.md` §10.1）。默认 MJPEG 可绕开 ②。
 - C++ ranged-for 里 `for (auto &x : obj()["key"])` 会绑定到临时对象的子对象（悬空），先把 json 存到局部变量再遍历。
 - **PowerShell 管道给 `python -` 会把中文变成 `?`**：编辑含中文的源文件一律用编辑工具，不要用 here-string 脚本改写。
-- **预览解码两个坑**：`PvHeader.flags` 的关键帧位是 `0x04`（bit 0 是小端标记）；`h264_qsv` 不设 `forced_idr=1` 时"关键帧"是非 IDR 切片，WebCodecs 永远起不来。WebCodecs `description` 要 avcC 不是 Annex-B（见 `40-server.md` §10.1）。
-- C++ ranged-for 里 `for (auto &x : obj()["key"])` 会绑定到临时对象的子对象（悬空），先把 json 存到局部变量再遍历。
 - Radxa Q8B 上 AprilTag 单核 ~15–22 ms（估算）→ 120 fps 不可能全检，靠 hub 跳帧到 45–65 fps。
 - Windows 原生 PTP 支持有限，多机同步前先验证（决策 #21）。
 
@@ -318,7 +315,7 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 | 13 | 2026-12-04 | `MV_CC_FreeImageBuffer` 在回调线程调用改为待验证项，失败则引入 `RetireQueue` | 覆盖旧帧时的释放位置未经实测 | 待验证 |
 | 14 | 2026-12-04 | FrameHub = `std::array` 固定槽位环形队列，单写多读，槽数 < SDK 节点数 | 缓存友好、无动态分配、hub 不会占满驱动池 | 已定 |
 | 15 | 2026-12-04 | 相机以 **序列号为主键**；`EnumDevices` 只在控制线程调用，结果拷进 `map<sn, DeviceInfo>` | SDK 枚举非线程安全且列表内存由 SDK 持有 | 已定 |
-| 16 | 2026-12-04 | Preview 改为 **H.264 硬编 + Annex-B 直通 Zenoh**，WebCodecs 解码；无订阅者时管线卸载 | 720p60 JPEG 带宽/延迟不可接受；ffmpeg 8 已带 QSV/MF | 已定 |
+| 16 | 2026-12-04 | ~~Preview 改为 H.264 硬编 + Annex-B 直通 Zenoh，WebCodecs 解码~~ → 被 #30 修订：默认 MJPEG，H.264 可选 | 720p60 JPEG 带宽/延迟不可接受；ffmpeg 8 已带 QSV/MF | 已修订 |
 | 17 | 2026-12-04 | 外参归 SLAM 在线优化；Calib 管线只管内参（ChArUco） | 相机管线只对相机负责；设计外参 + 在线微调省掉同步抓帧 | 已定 |
 | 18 | 2026-12-04 | 热路径 Zenoh 载荷为裸字节；JSON/YAML 仅控制面与前端 | 同一份 IDL，字段键是纯开销 | 已定 |
 | 19 | 2026-12-04 | 时间域：PTP 域 0，表示统一 Unix ns，TAI↔UTC 只在驱动边界换算 | 多机协同 + 相机锁存对齐的是 `system_clock` | 已定 |
@@ -332,6 +329,7 @@ Key 空间以**相机序列号**为主键（用户可见名只做别名，避免
 | 26 | 2026-12-04 | 相机时钟：**水印锚点（曝光结束）+ offset-vs-time 漂移拟合**为主路径，锁存法降级 | `hikvision-timestamp-sync` 实测：水印锚点 p95 0.12–0.17 ms，曝光开始锚点 AE 下 19 ms，锁存法 p50 0.75–1.5 ms；漂移 ≈220 ms/天 | 已定（修订 §7 原锁存法描述） |
 | 27 | 2026-12-04 | AprilTag 预算采用 155H 实测：全链路 3.62 ms p50 / 6.86 ms p99（dec=3，3 标签） | `apriltag-detection-pose` skill §5；5×120 fps 在 155H 上 CPU 宽裕，瓶颈是 USB 拓扑 | 已定 |
 | 28 | 2026-12-04 | Q8B 数字标注为估算（无实测），A76 ≈ 4–6× 155H P-core | 尚无 Radxa 实机数据 | 待验证 |
+| 30 | 2026-12-05 | **Preview 默认改为 MJPEG**（core 内 `cv::imencode`，`encoding: h264` 仍需显式开启）；WS 帧加 1 字节 `mode`；server 预览投递改为 5 ms 轮询 + 每会话 seq 游标 | 原 100 ms 轮询每 tick 只发"最新一段"，把 60 fps 抽成 10 fps 且丢掉 P 帧 → 卡顿 + 动态鬼影。MJPEG 每帧独立，从根上不存在参考链问题 | 已定 |
 
 ## 13. 如何更新本文
 

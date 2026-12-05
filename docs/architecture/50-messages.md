@@ -53,7 +53,7 @@ target_include_directories(photonvision_idl INTERFACE "${IDL_GEN_DIR}")
 | 用途 | 格式 | 例 |
 |---|---|---|
 | **热路径小消息** | `#pragma pack(1)` POD，定宽字段，统一 `PvHeader` | tags、imu、odom、pose、camera_info |
-| **大块流** | `PvHeader` + 原始字节 | H.264 段、JPEG（回退） |
+| **大块流** | `PvHeader` + 原始字节 | H.264 段、JPEG 帧 |
 | 控制面 | JSON（nlohmann） | 配置、命令、状态、发现事件、地图 |
 
 ### 4.1 热路径 POD：直接用生成的 struct 还是手写 POD？
@@ -140,6 +140,22 @@ struct H264Segment {
 
 一段 = 一个 GOP 内从 IDR 到下一个 IDR 前的所有帧？**不是**——为了低延迟，**每帧一段**（ IDR 帧 + 后续 P 帧各自一段），订阅者从任意 IDR 段开始解码。GOP 30 帧，所以最坏等 0.5 s 出图。
 
+**注意**：H.264 段的参考链必须完整。转发端（server）只能按 `seq` 连续投递；一旦缺口就跳到最近的 IDR，绝不能送"参考帧没送过"的 delta。
+
+### 4.6 JPEG 帧（MJPEG 预览，默认）
+
+```cpp
+struct JpegFrame {
+    PvHeader header;           // kind=7，flags.bit2 恒为 1（每帧独立可解）
+    int64_t  stamp_ns;
+    uint16_t width, height;
+    uint32_t data_size;
+    // uint8_t data[data_size] // 原始 JPEG
+};
+```
+
+发布到 `pv/cameras/{sn}/preview`（与 H.264 同一话题，由 `PvHeader.kind` 区分）。每帧独立，订阅端可以直接丢弃落后帧。
+
 ## 5. 编解码层 `libs/wire`
 
 ```cpp
@@ -163,7 +179,7 @@ nlohmann::json to_json(const TagObservationArray&, const std::vector<TagObservat
 
 | 数据 | congestion | priority | history | 订阅端处理 |
 |---|---|---|---|---|
-| H.264 段 | DROP | Real Time | Last | 入单槽，等 WS 拉走 |
+| 预览段（H.264/JPEG） | DROP | Real Time | Last | 入环形历史（120 段），WS 按 seq 游标取走 |
 | tags | DROP | Data | Last | 解码 + 入 BoundedQueue(16) |
 | imu / odom | BLOCK | Data | Last | 解码 + 入 BoundedQueue(4096/512) |
 | pose | BLOCK | Data | Last | 解码 + 入队 |

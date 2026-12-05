@@ -313,4 +313,23 @@ namespace pv::video
         sws_freeContext(sws);
         return Status::Ok();
     }
+
+    Status convertToBgr(const Frame &frame, int dst_w, int dst_h, std::vector<uint8_t> &out)
+    {
+        const AVPixelFormat src = toAvFormat(frame.encoding());
+        if (src == AV_PIX_FMT_NONE)
+            return Status::error(1, "unsupported pixel encoding");
+        SwsContext *sws = sws_getContext(static_cast<int>(frame.meta().width), static_cast<int>(frame.meta().height),
+                                         src, dst_w, dst_h, AV_PIX_FMT_BGR24, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!sws)
+            return Status::error(1, "sws_getContext failed");
+        out.resize(static_cast<size_t>(dst_w) * dst_h * 3);
+        const uint8_t *srcSlice[4] = {frame.data(), nullptr, nullptr, nullptr};
+        const int srcStride[4] = {static_cast<int>(frame.meta().step), 0, 0, 0};
+        uint8_t *dstSlice[4] = {out.data(), nullptr, nullptr, nullptr};
+        const int dstStride[4] = {dst_w * 3, 0, 0, 0};
+        sws_scale(sws, srcSlice, srcStride, 0, static_cast<int>(frame.meta().height), dstSlice, dstStride);
+        sws_freeContext(sws);
+        return Status::Ok();
+    }
 } // namespace pv::video

@@ -1,6 +1,7 @@
 #include "server/zenoh_bridge.h"
 
 #include <algorithm>
+#include <cstring>
 #include <thread>
 
 #include "libs/platform/platform.h"
@@ -268,10 +269,38 @@ namespace pv::server
         ps.sub = std::make_unique<zenoh_io::Subscriber>();
         ps.sub->declare(
             zenoh_, "pv/cameras/" + sn + "/preview",
-            [this, sn](const std::string &, const uint8_t *d, size_t n) {
+            [this, sn](const std::string &, const uint8_t *d, size_t len) {
+                if (len < sizeof(wire::PvHeader))
+                    return;
+                wire::PvHeader pvh{};
+                std::memcpy(&pvh, d, sizeof(pvh));
+                if (!pvh.validMagic())
+                    return;
+                if (pvh.kind == static_cast<uint8_t>(wire::Kind::Jpeg))
+                {
+                    // MJPEG：每帧独立，原样转发（前端自解码，丢帧不会花屏）
+                    wire::JpegFrame jf{};
+                    const uint8_t *jpeg = nullptr;
+                    size_t jpeg_size = 0;
+                    if (!wire::decodeJpeg(d, len, jf, jpeg, jpeg_size, nullptr) || jpeg_size == 0)
+                        return;
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    PreviewFrame f;
+                    f.sn = sn;
+                    f.stamp_ns = jf.stamp_ns;
+                    f.seq = jf.header.seq;
+                    f.keyframe = true;
+                    f.jpeg = true;
+                    f.bytes.assign(d, d + len);
+                    auto &hist = preview_history_[sn];
+                    hist.push_back(std::move(f));
+                    while (hist.size() > kPreviewHistoryFrames)
+                        hist.pop_front();
+                    return;
+                }
                 wire::H264Segment seg{};
                 std::vector<std::vector<uint8_t>> nalus;
-                if (!wire::decodeH264(d, n, seg, nalus, nullptr))
+                if (!wire::decodeH264(d, len, seg, nalus, nullptr))
                     return;
                 std::lock_guard<std::mutex> lk(mtx_);
                 // 编码器只在 IDR 前带 SPS/PPS；中途加入的订阅者拿不到参数集就无法配置解码器。
@@ -285,7 +314,7 @@ namespace pv::server
                 std::vector<std::vector<uint8_t>> out;
                 if (!params.first.empty() && !params.second.empty()) out = {params.first, params.second};
                 for (const auto &n : nalus) out.push_back(n);
-                PreviewFrame &f = latest_preview_[sn];
+                PreviewFrame f;
                 f.sn = sn;
                 f.stamp_ns = seg.stamp_ns;
                 f.seq = seg.header.seq;
@@ -296,6 +325,11 @@ namespace pv::server
                 f.keyframe = idr;
                 if (idr) seg.header.flags |= wire::kFlagKeyframe; else seg.header.flags &= static_cast<uint8_t>(~wire::kFlagKeyframe);
                 f.bytes = wire::encodeH264(seg, out);
+                // 环形历史：慢消费者落后太多时宁可等下一个 IDR，也不能让它从 GOP 中间开始
+                auto &hist = preview_history_[sn];
+                hist.push_back(std::move(f));
+                while (hist.size() > kPreviewHistoryFrames)
+                    hist.pop_front();
             },
             [] {});
         preview_subs_[sn] = std::move(ps);
@@ -310,7 +344,7 @@ namespace pv::server
         {
             preview_subs_.erase(it);
             std::lock_guard<std::mutex> lk(mtx_);
-            latest_preview_.erase(sn);
+            preview_history_.erase(sn);
             preview_params_.erase(sn);
         }
     }
@@ -329,15 +363,50 @@ namespace pv::server
         return it == preview_subs_.end() ? 0 : it->second.refs;
     }
 
-    bool ZenohBridge::peekPreview(const std::string &sn, PreviewFrame &out, uint64_t &seen_seq)
+    bool ZenohBridge::readPreview(const std::string &sn, uint64_t &cursor, std::vector<PreviewFrame> &out, size_t max)
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = latest_preview_.find(sn);
-        if (it == latest_preview_.end() || it->second.seq == seen_seq)
+        auto it = preview_history_.find(sn);
+        if (it == preview_history_.end() || it->second.empty())
             return false;
-        out = it->second;
-        seen_seq = it->second.seq;
-        return true;
+        const auto &hist = it->second;
+        // 管线重挂 / 编码器重建时 seq 从 0 重新开始：游标比历史尾部还大就当作重新开始
+        if (cursor != kNoSeq && hist.back().seq < cursor)
+            cursor = kNoSeq;
+        auto begin = hist.begin();
+        if (cursor != kNoSeq)
+            while (begin != hist.end() && begin->seq <= cursor)
+                ++begin;
+        if (begin == hist.end())
+            return false;
+        // 只有两种情况可以接着送：第一段是 IDR，或 seq 严格接续上一段。
+        // 否则（首次消费 / 追不上被裁剪 / 管线重挂）从**最近**的 IDR 重新对齐：
+        // 直播预览宁可跳过旧帧，也不能让新订阅者先解码两秒积压。
+        if (cursor == kNoSeq || begin->seq != cursor + 1)
+        {
+            auto k = hist.end();
+            while (k != hist.begin())
+            {
+                auto prev = std::prev(k);
+                if (prev->keyframe)
+                {
+                    k = prev;
+                    break;
+                }
+                k = prev;
+            }
+            if (k == hist.end() || !k->keyframe)
+            {
+                cursor = hist.back().seq; // 一个 IDR 都还没等到：先丢弃 delta
+                return false;
+            }
+            begin = k;
+        }
+        for (auto i = begin; i != hist.end() && out.size() < max; ++i)
+            out.push_back(*i);
+        if (!out.empty())
+            cursor = out.back().seq;
+        return !out.empty();
     }
 
     void ZenohBridge::injectCoreState(const std::string &text, int64_t now_ns)

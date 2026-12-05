@@ -7,7 +7,7 @@ applyTo: '**/*.{h,hpp,cpp,cc,cxx,idl}'
 
 完整设计见 `.github/skills/system-architecture/SKILL.md`；实现相机层、管线、SLAM、服务后端、消息层之前先读它。
 
-1. **原始像素不出视觉核心进程。** Zenoh 只承载控制面、遥测、观测/位姿、H.264 编码预览。不要把 `sensor_msgs/Image` 或任何整帧像素放进 Zenoh payload。
+1. **原始像素不出视觉核心进程。** Zenoh 只承载控制面、遥测、观测/位姿、编码预览（MJPEG 默认 / H.264 可选）。不要把 `sensor_msgs/Image` 或任何整帧像素放进 Zenoh payload。
 2. **帧是共享只读所有权**：`std::shared_ptr<const pv::Frame>`，经环形 FrameHub（`std::array` 槽，槽数 < SDK 节点数）扇出，每个消费者一个只读 Cursor。管线只拿只读视图，不复制像素；需要别的像素格式在自己线程里转换。
 3. **SDK 缓存节点是有限资源**：任何持有帧超过一帧处理时间的代码都要有上限；`framesInFlight` 看门狗不能删。
 4. **相机以序列号为主键**（配置、状态、Zenoh key、日志）。`MV_CC_EnumDevices` 只能在控制线程调用，结果立刻深拷贝进 `map<sn, DeviceInfo>`，之后不引用 SDK 列表内存。

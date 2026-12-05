@@ -8,11 +8,12 @@
 //   * 订阅 pv/state/core、pv/slam/state、pv/discovery、pv/slam/out/pose_json → StateCache
 //   * query pv/ctrl/core、pv/ctrl/slam、pv/slam/map
 //   * PreviewBridge：某 sn 有 ≥1 个 WS 订阅者时才订阅 pv/cameras/{sn}/preview，
-//     最新一段缓存在 latest_preview_（WS 线程取走，丢段不排队）
+//     段进 preview_history_ 环形队列；每个 WS 会话按 seq 游标顺序取走（见 readPreview）
 // ============================================================
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -31,9 +32,10 @@ namespace pv::server
     struct PreviewFrame
     {
         std::string sn;
-        std::vector<uint8_t> bytes; // PvHeader(kind=H264) + NAL
+        std::vector<uint8_t> bytes; // 完整内层载荷（H264Segment 或 JpegFrame）
         int64_t stamp_ns = 0;
         bool keyframe = false;
+        bool jpeg = false;
         uint64_t seq = 0;
     };
 
@@ -78,8 +80,13 @@ namespace pv::server
         void addPreviewSubscriber(const std::string &sn);
         void removePreviewSubscriber(const std::string &sn);
         int previewSubscriberCount(const std::string &sn) const;
-        // 读取某 sn 的最新段；seq 比 seen_new 则返回 true 并更新 seen（多会话各自独立消费）
-        bool peekPreview(const std::string &sn, PreviewFrame &out, uint64_t &seen_seq);
+
+        // 游标初值：表示"尚未开始消费"，第一次从最近的 IDR 起送
+        static constexpr uint64_t kNoSeq = ~0ull;
+        // 读取 sn 上 cursor 之后的连续段（按 seq 升序），最多 max 段；cursor 原地推进。
+        // 若游标已经跟不上（历史被裁剪）或管线重挂导致 seq 归零，会跳到最近的 IDR 重新对齐。
+        // 绝不返回参考链断开的 delta：H.264 丢一个 P 帧会让后续帧一直"拖影"，直到下一个 IDR。
+        bool readPreview(const std::string &sn, uint64_t &cursor, std::vector<PreviewFrame> &out, size_t max);
 
         // 期望状态查询端：core / slam 启动时 query pv/server/config/desired 反拉
         void setDesiredProvider(std::function<nlohmann::json()> f);
@@ -116,7 +123,9 @@ namespace pv::server
         int64_t core_state_ns_ = 0, slam_state_ns_ = 0;
         std::map<std::string, nlohmann::json> devices_; // sn → {sn, vendor, model, transport, configured?}
         std::vector<nlohmann::json> events_;
-        std::map<std::string, PreviewFrame> latest_preview_;
+        // sn → 最近 kPreviewHistoryFrames 段（按 seq 递增）。多个 WS 会话各自持游标消费。
+        static constexpr size_t kPreviewHistoryFrames = 120;
+        std::map<std::string, std::deque<PreviewFrame>> preview_history_;
         std::map<std::string, std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> preview_params_; // sn → {SPS, PPS}
     };
 } // namespace pv::server

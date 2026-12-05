@@ -164,6 +164,16 @@ namespace pv::wire
         // uint32_t nal_sizes[nal_count]
         // uint8_t data[]
     };
+
+    // ---------- jpeg（MJPEG 预览：每帧独立，没有参考链，丢帧不会花屏）----------
+    struct JpegFrame
+    {
+        PvHeader header; // kind=Jpeg；每帧都是关键帧
+        int64_t stamp_ns;
+        uint16_t width, height;
+        uint32_t data_size;
+        // uint8_t data[data_size]
+    };
 #pragma pack(pop)
 
     static_assert(std::is_trivially_copyable_v<Imu>);
@@ -171,6 +181,7 @@ namespace pv::wire
     static_assert(std::is_trivially_copyable_v<PoseWithCovarianceStamped>);
     static_assert(std::is_trivially_copyable_v<CameraInfo>);
     static_assert(std::is_trivially_copyable_v<H264Segment>);
+    static_assert(std::is_trivially_copyable_v<JpegFrame>);
 
     // ------------------------------------------------------------
     // 编解码。decode 校验 magic / version / payload_len / elem_size / 越界。
@@ -227,6 +238,11 @@ namespace pv::wire
     // H.264 段：header + nal_sizes + data
     std::vector<uint8_t> encodeH264(const H264Segment &seg, const std::vector<std::vector<uint8_t>> &nalus);
     bool decodeH264(const uint8_t *data, size_t size, H264Segment &seg, std::vector<std::vector<uint8_t>> &nalus,
+                    std::string *err);
+
+    // JPEG 帧：header + 原始 JPEG 字节
+    std::vector<uint8_t> encodeJpeg(const JpegFrame &frame, const uint8_t *jpeg, size_t size);
+    bool decodeJpeg(const uint8_t *data, size_t size, JpegFrame &frame, const uint8_t *&jpeg, size_t &jpeg_size,
                     std::string *err);
 
     // JSON 镜像（低频，给前端 / 人看）

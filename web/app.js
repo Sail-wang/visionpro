@@ -43,11 +43,60 @@ async function poll() {
 }
 setInterval(poll, 2000);
 
+function badgeCls(state) {
+  return state === 'Streaming' || state === 'Running' ? 'ok' : (state === 'Faulted' || state === 'Error' ? 'err' : 'warn');
+}
 function badge(state) {
-  const cls = state === 'Streaming' || state === 'Running' ? 'ok' : (state === 'Faulted' || state === 'Error' ? 'err' : 'warn');
-  return `<span class="badge ${cls}">${state ?? '-'}</span>`;
+  return `<span class="badge ${badgeCls(state)}">${state ?? '-'}</span>`;
 }
 
+function previewMode(c) {
+  const p = (c.pipelines || []).find((x) => x.type === 'preview');
+  return p?.config?.encoding === 'h264' ? 'h264' : 'mjpeg';
+}
+
+// 结构签名：相机集合 / alias / 管线 name+type+encoding。只有它变了才重建 DOM ——
+// 每次轮询都重写 innerHTML 会把 <canvas> 换掉，画面闪一下（卡顿）且解码器白跑。
+function cameraSignature(cams) {
+  return cams.map((c) => `${c.serial}|${c.alias || ''}|${(c.pipelines || []).map((p) => `${p.type}/${p.name}/${p.config?.encoding || ''}`).join(',')}`).join(';');
+}
+
+function cameraCard(c) {
+  const s = c.state || {};
+  const hasPreview = (c.pipelines || []).some((p) => p.type === 'preview');
+  const mode = previewMode(c);
+  const rows = (s.pipelines || []).map((p) => `<tr><td>${p.name}</td><td>${p.type}</td><td>${p.state ?? '-'}</td><td>${fmt(p.fps, 1)}</td><td>${p.latency_ms == null ? '-' : fmt(p.latency_ms, 2) + ' ms'}</td><td>${p.backend ?? ''}</td></tr>`).join('');
+  return `<div class="card" data-sn="${c.serial}">
+      <div class="title"><span>${c.alias || c.serial}</span><span class="badge" id="pvb-${c.serial}">${s.state ?? '-'}</span></div>
+      <div class="meta" id="pvm-${c.serial}">SN ${c.serial} · ${fmt(s.fps, 1)} fps · 在途 ${s.in_flight ?? '-'}</div>
+      ${hasPreview ? `<canvas id="pv-${c.serial}" width="960" height="720"></canvas><div class="hint">${mode === 'h264' ? 'H.264 / WebCodecs' : 'MJPEG'}</div>` : '<div class="hint">无 preview 管线（在配置里添加 type: preview 即可看到画面）</div>'}
+      <table><thead><tr><th>管线</th><th>类型</th><th>状态</th><th>fps</th><th>延迟</th><th>后端</th></tr></thead><tbody id="pvt-${c.serial}">${rows}</tbody></table>
+      <div style="margin-top:6px"><button onclick="resetCamera('${c.serial}')">重置相机</button></div>
+    </div>`;
+}
+
+function updateCameraNumbers(cams) {
+  for (const c of cams) {
+    const s = c.state || {};
+    const b = document.getElementById('pvb-' + c.serial);
+    if (b) { b.textContent = s.state ?? '-'; b.className = 'badge ' + badgeCls(s.state); }
+    const m = document.getElementById('pvm-' + c.serial);
+    if (m) m.textContent = `SN ${c.serial} · ${fmt(s.fps, 1)} fps · 在途 ${s.in_flight ?? '-'}`;
+    const tb = document.getElementById('pvt-' + c.serial);
+    if (!tb) continue;
+    const rows = tb.querySelectorAll('tr');
+    (s.pipelines || []).forEach((p, i) => {
+      const cells = rows[i]?.children;
+      if (!cells) return;
+      if (cells[2]) cells[2].textContent = p.state ?? '-';
+      if (cells[3]) cells[3].textContent = fmt(p.fps, 1);
+      if (cells[4]) cells[4].textContent = p.latency_ms == null ? '-' : fmt(p.latency_ms, 2) + ' ms';
+      if (cells[5]) cells[5].textContent = p.backend ?? '';
+    });
+  }
+}
+
+let cameraSig = '';
 async function renderCameras() {
   const devs = (await api('/devices')).devices || [];
   $('devices').innerHTML = devs.map((d) => `
@@ -55,33 +104,33 @@ async function renderCameras() {
     <div class="meta">${d.vendor ?? ''} ${d.model ?? ''} · ${d.transport ?? ''} · 事件 ${d.event ?? ''}</div></div>`).join('')
     || '<div class="hint">尚无设备（等待 core 枚举 / 插拔相机）。</div>';
 
-  $('cameras').innerHTML = (coreState?.cameras ?? []).map((c) => {
-    const s = c.state || {};
-    const pipelines = (s.pipelines || []).map((p) => `<tr><td>${p.name}</td><td>${p.type}</td><td>${p.state}</td><td>${fmt(p.fps, 1)}</td><td>${fmt(p.latency_ms, 2)} ms</td><td>${p.backend ?? ''}</td></tr>`).join('');
-    const hasPreview = (c.pipelines || []).some((p) => p.type === 'preview');
-    return `<div class="card">
-      <div class="title"><span>${c.alias || c.serial}</span>${badge(s.state)}</div>
-      <div class="meta">SN ${c.serial} · ${fmt(s.fps, 1)} fps · 在途 ${s.in_flight ?? '-'}</div>
-      ${hasPreview ? `<canvas id="pv-${c.serial}" width="960" height="720"></canvas>` : '<div class="hint">无 preview 管线（在配置里添加 type: preview 即可看到画面）</div>'}
-      <table><thead><tr><th>管线</th><th>类型</th><th>状态</th><th>fps</th><th>延迟</th><th>后端</th></tr></thead><tbody>${pipelines}</tbody></table>
-      <div style="margin-top:6px"><button onclick="resetCamera('${c.serial}')">重置相机</button></div>
-    </div>`;
-  }).join('') || '<div class="hint">尚无已配置相机：到「配置」页添加 cameras[].serial。</div>';
-  for (const c of coreState?.cameras ?? []) if ((c.pipelines || []).some((p) => p.type === 'preview')) attachVideo(c.serial);
+  const cams = coreState?.cameras ?? [];
+  const sig = cameraSignature(cams);
+  if (sig !== cameraSig) {
+    cameraSig = sig;
+    $('cameras').innerHTML = cams.map(cameraCard).join('')
+      || '<div class="hint">尚无已配置相机：到「配置」页添加 cameras[].serial。</div>';
+    for (const c of cams) if ((c.pipelines || []).some((p) => p.type === 'preview')) attachVideo(c.serial);
+  }
+  updateCameraNumbers(cams);
   updateSubscriptions();
 }
 window.resetCamera = async (sn) => { await api(`/cameras/${sn}/actions/reset`, { method: 'POST' }); };
 $('btn-rescan').onclick = () => api('/devices/rescan', { method: 'POST' }).then(poll);
 
-// ---------------- WebSocket + WebCodecs 预览 ----------------
+// ---------------- WebSocket + 预览（MJPEG 默认 / H.264 可选） ----------------
+// /ws 二进制帧：[1B sn_len][sn][8B stamp_ns LE][4B flags LE][1B mode][payload]
+//   mode=0 → payload 是 H264Segment（68B 头 + nal 尺寸表 + NAL 字节）
+//   mode=1 → payload 是 JpegFrame（36B 头 + JPEG 字节）
 let ws = null;
-const decoders = new Map(); // sn → {decoder, configured, canvas}
+let subsSent = null;
+const decoders = new Map(); // sn → {decoder, configured, canvas, needKey, jpegBusy}
 function wsConnect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => updateSubscriptions();
-  ws.onclose = () => setTimeout(wsConnect, 1000);
+  ws.onopen = () => { subsSent = null; updateSubscriptions(); };
+  ws.onclose = () => { subsSent = null; setTimeout(wsConnect, 1000); };
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
@@ -94,17 +143,30 @@ function wsConnect() {
 }
 wsConnect();
 
+let calibSubSn = null;
 function updateSubscriptions() {
-  if (!ws || ws.readyState !== 1) return;
+  if (!ws || ws.readyState !== 1) { subsSent = null; return; }
   const previews = [];
-  if (currentView === 'cameras') for (const c of coreState?.cameras ?? []) if ((c.pipelines || []).some((p) => p.type === 'preview')) previews.push(c.serial);
-  if (currentView === 'calibration') { const sn = $('calib-sn').value; if (sn) { previews.push(sn); decoderFor(sn).canvas = $('calib-video'); } }
+  if (currentView === 'cameras')
+    for (const c of coreState?.cameras ?? [])
+      if ((c.pipelines || []).some((p) => p.type === 'preview')) previews.push(c.serial);
+  if (currentView === 'calibration') {
+    const sn = $('calib-sn').value;
+    if (sn) { previews.push(sn); calibSubSn = sn; decoderFor(sn).canvas = $('calib-video'); }
+  }
+  const key = previews.join(',');
+  if (key === subsSent) return;
+  if (subsSent) {
+    const removed = subsSent.split(',').filter((s) => s && !previews.includes(s));
+    if (removed.length) ws.send(JSON.stringify({ type: 'unsubscribe', previews: removed }));
+  }
   ws.send(JSON.stringify({ type: 'subscribe', previews, topics: ['state', 'pose'] }));
+  subsSent = key;
 }
 
 function decoderFor(sn) {
   let d = decoders.get(sn);
-  if (!d) { d = { decoder: null, configured: false, canvas: null }; decoders.set(sn, d); }
+  if (!d) { d = { decoder: null, configured: false, canvas: null, needKey: true, jpegBusy: false }; decoders.set(sn, d); }
   return d;
 }
 function attachVideo(sn) { decoderFor(sn).canvas = document.getElementById('pv-' + sn); }
@@ -117,10 +179,20 @@ function concat(parts) {
 }
 
 function onBinaryFrame(dv, u8) {
-  if (u8.length < 13) return;
+  if (u8.length < 14) return;
   const snLen = u8[0];
   const sn = new TextDecoder().decode(u8.subarray(1, 1 + snLen));
-  const seg = 1 + snLen + 8 + 4;
+  const mode = u8[1 + snLen + 8 + 4];
+  const at = 1 + snLen + 8 + 4 + 1; // payload 起始
+  if (mode === 1) {
+    // JpegFrame：PvHeader(20) + stamp(8) + w(2) + h(2) + data_size(4)
+    if (u8.length < at + 36) return;
+    const size = dv.getUint32(at + 32, true);
+    if (at + 36 + size > u8.length) return;
+    drawJpeg(sn, u8.subarray(at + 36, at + 36 + size));
+    return;
+  }
+  const seg = at;
   if (u8.length < seg + 68) return;
   const flags = dv.getUint32(seg + 6, true);
   const width = dv.getUint16(seg + 60, true), height = dv.getUint16(seg + 62, true);
@@ -133,11 +205,30 @@ function onBinaryFrame(dv, u8) {
   feedDecoder(sn, nals, (flags & 0x4) !== 0, width, height); // bit2 = kFlagKeyframe
 }
 
+// MJPEG：每帧独立，上一帧还没画完就直接丢（不会花屏，只少一帧）
+function drawJpeg(sn, bytes) {
+  const d = decoderFor(sn);
+  if (d.jpegBusy) return;
+  d.jpegBusy = true;
+  createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }))
+    .then((bmp) => { drawBitmap(sn, bmp); bmp.close(); })
+    .catch(() => {})
+    .finally(() => { d.jpegBusy = false; });
+}
+
+function drawBitmap(sn, bmp) {
+  const cv = decoderFor(sn).canvas;
+  if (!cv || !cv.getContext) return;
+  if (cv.width !== bmp.width) cv.width = bmp.width;
+  if (cv.height !== bmp.height) cv.height = bmp.height;
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+}
+
 function feedDecoder(sn, nals, keyframe, width, height) {
   const d = decoderFor(sn);
   const isParam = (n) => n.length > 0 && ((n[0] & 0x1f) === 7 || (n[0] & 0x1f) === 8);
   const params = nals.filter(isParam);
-  if (params.length && !d.configured) {
+  if (!d.configured && params.length) {
     // WebCodecs 要 avcC（AVCDecoderConfigurationRecord），不是 Annex-B：
     //   [1]configurationVersion=1 [1]AVCProfileIndication [1]profile_compat [1]AVCLevelIndication
     //   [1]0xFF(6bit reserved + lengthSizeMinusOne=3) [1]0xE0|numSPS  SPS: [2]len+NAL  PPS: [1]numPPS  [2]len+NAL
@@ -148,10 +239,12 @@ function feedDecoder(sn, nals, keyframe, width, height) {
       const desc = new Uint8Array(rec);
       const profile = [sps[1], sps[2], sps[3] & 0x3f].map((v) => v.toString(16).padStart(2, '0')).join('');
       try {
-        d.decoder = new VideoDecoder({ output: (f) => drawFrame(sn, f), error: (e) => { console.warn('decoder', e); d.configured = false; } });
+        if (d.decoder) { try { d.decoder.close(); } catch { /* 已关闭 */ } d.decoder = null; }
+        d.decoder = new VideoDecoder({ output: (f) => drawFrame(sn, f), error: (e) => { console.warn('decoder', e); d.configured = false; d.needKey = true; } });
         d.decoder.configure({ codec: 'avc1.' + profile, codedWidth: width || 1280, codedHeight: height || 720, description: desc, optimizeForLatency: true });
         d.configured = true;
-      } catch (e) { console.warn('configure failed', e); return; }
+        d.needKey = true; // 配置完必须等 IDR，否则第一帧 delta 没有参考
+      } catch (e) { console.warn('configure failed', e); d.configured = false; return; }
     } else return;
   }
   if (!d.configured || d.decoder.state !== 'configured') return;
@@ -159,6 +252,12 @@ function feedDecoder(sn, nals, keyframe, width, height) {
   if (!frameNals.length) return;
   // 只有含 IDR 切片（type 5）的段才能作为 key 帧；否则按 delta 送
   const hasIdr = frameNals.some((n) => (n[0] & 0x1f) === 5);
+  if (!hasIdr) {
+    // 参考链：没拿到 IDR 就送 delta 会花屏/鬼影；解码队列积压太深时等下一个 IDR 重新对齐，
+    // 而不是让延迟越积越大。
+    if (d.needKey) return;
+    if (d.decoder.decodeQueueSize > 8) { d.needKey = true; return; }
+  } else d.needKey = false;
   // avcC 里 lengthSizeMinusOne=3 → 每个NAL 前 4 字节长度前缀（不是 Annex-B 起始码）
   const parts = [];
   for (const n of frameNals) { const len = new Uint8Array([(n.length >>> 24) & 0xff, (n.length >>> 16) & 0xff, (n.length >>> 8) & 0xff, n.length & 0xff]); parts.push(len, n); }

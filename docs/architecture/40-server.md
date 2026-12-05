@@ -48,7 +48,7 @@ cameras:
     settings: { pixel_format: Mono8, width: 1440, height: 1080, fps: 120, exposure_us: 4000 }
     pipelines:
       - { type: apriltag, name: tags, config: { family: tag36h11, tag_size_m: 0.1651 } }
-      - { type: preview,  name: preview, config: { max_width: 1280, fps: 30, bitrate_kbps: 4000, encoder: [qsv, mf, x264] } }
+      - { type: preview,  name: preview, config: { encoding: mjpeg, quality: 80, max_width: 1280, fps: 30 } }  # 默认；encoding: h264 时用 bitrate_kbps/encoder
     intrinsics: { model: pinhole_radtan, fx: 1123.4, fy: 1123.9, cx: 719.1, cy: 539.7, dist: [-0.18, 0.04, 0, 0], rms_px: 0.21 }
     extrinsics: { parent: base_link, xyz_m: [0.2, 0.0, 0.3], rpy_rad: [0, 0, 0], mode: refine }   # 设计值 + SLAM 在线优化
 slam:
@@ -106,9 +106,8 @@ UI 设备页显示：已配置相机（有 alias） / 发现未配置（只有 s
 | GET | `/devices` | 所有发现的设备（含未配置） |
 | GET | `/cameras` | 已配置相机 + 能力 + 当前状态 |
 | GET | `/cameras/{sn}/state` | 单相机状态 |
-| GET | `/cameras/{sn}/stream.mjpeg` | **MJPEG 回退**（WebCodecs 不可用时） |
+| WS | `/ws` | 遥测 + 位姿 + **预览段**（MJPEG 或 H.264，见 §6） |
 | GET | `/cameras/{sn}/stream.mp4` | **fMP4 over WS 的 HTTP 回退**（可选，v2） |
-| WS | `/ws` | 遥测 + 位姿 + **H.264 段**（见 §6） |
 | GET | `/config` | 配置 + revision（`ETag`） |
 | PUT | `/config` | 全量替换，`If-Match` 必填 → 校验 → 写入 → 下发 |
 | GET | `/config/history` | 历史列表 |
@@ -125,37 +124,47 @@ UI 设备页显示：已配置相机（有 alias） / 发现未配置（只有 s
 | POST | `/processes/{name}/{start\|stop\|restart}` | 手动管理子进程 |
 | GET | `/events?since=` | 事件环 |
 
-## 6. 预览：H.264 端到端
+## 6. 预览：MJPEG（默认）/ H.264 可选
 
 ```
-core PreviewPipeline ──Zenoh(Annex-B 段)──► server PreviewBridge ──WS 二进制帧──► 浏览器 WebCodecs
-                                                   │
-                                                   └──► MJPEG 回退（解码 H.264 → JPEG，仅在客户端请求时）
+core PreviewPipeline ──Zenoh(JPEG 帧 / Annex-B 段)──► server PreviewBridge ──WS 二进制帧──► 浏览器
+                                                        （按 seq 顺序送，绝不跳过 GOP 中间的帧）
 ```
+
+**默认 `encoding: mjpeg`**：每帧独立 JPEG，浏览器 `createImageBitmap` 直接画。丢帧不会花屏/拖影，也不需要解码器状态机——这是预览的主路径。
+**`encoding: h264`**：QSV/MF/x264 硬编，带宽只有 JPEG 的 1/4，但依赖参考链；server 必须按 seq 连续转发、新订阅者从最近的 IDR 开始。作为测试/低带宽选项。
 
 ### 6.1 WebSocket 帧
 
-- 文本帧：`{"type":"hello"}`、`{"type":"state",...}`、`{"type":"pose",...}`、`{"type":"event",...}`、`{"type":"preview_info","sn":"...","codec":"avc1.640028","width":1280,"height":960,"fps":30}`。
-- 二进制帧（预览）：`[1B sn_len][sn][8B stamp_ns][4B flags(bit0=keyframe, bit1=config)][NAL bytes...]`。客户端按 sn 分流。
+- 文本帧：`{"type":"hello"}`、`{"type":"state",...}`、`{"type":"pose",...}`、`{"type":"event",...}`。
+- 二进制帧（预览）：`[1B sn_len][sn][8B stamp_ns][4B flags(bit0=keyframe, bit1=config)][1B mode][payload]`
+  - `mode=0`：payload = `H264Segment`（68B 头 + nal 尺寸表 + NAL 字节）
+  - `mode=1`：payload = `JpegFrame`（36B 头 + JPEG 字节）
+  客户端按 sn 分流，按 mode 选解码路径。
 - 客户端订阅：`{"type":"subscribe","previews":["DA1234567"],"topics":["state","pose"]}`。server 只转发被订阅的相机（这也是 core 懒加载的触发源：server 对某 sn 有 ≥1 个 WS 订阅者时才订阅该 sn 的 Zenoh topic）。
 
-### 6.2 浏览器解码（WebCodecs）
+### 6.2 浏览器端
 
 ```js
-const decoder = new VideoDecoder({ output: frame => canvas.getContext('2d').drawImage(frame, 0, 0), error: e => ... });
-// 收到 config 段（SPS/PPS）时
-decoder.configure({ codec: 'avc1.640028', codedWidth: 1280, codedHeight: 960, optimizeForLatency: true });
-// 每个 NAL
-decoder.decode(new EncodedVideoChunk({ type: keyframe ? 'key' : 'delta', timestamp: stamp_ns / 1000, data: nal }));
+// MJPEG（默认）：每帧独立，上一帧没画完就丢掉，不会花屏
+createImageBitmap(new Blob([jpegBytes], { type: 'image/jpeg' })).then(bmp => ctx.drawImage(bmp, 0, 0));
+
+// H.264：必须从 IDR 开始，且绝不能缺帧（缺一个 P 帧会拖影到下一个 IDR）
+decoder.configure({ codec: 'avc1.640028', codedWidth: 1280, codedHeight: 720, description: avcC, optimizeForLatency: true });
+decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data }));
 ```
 
-- 回退链：WebCodecs → mp4box.js + MSE → MJPEG。
-- 目标延迟：< 100 ms；WebCodecs 可做到 30–60 ms。
-- 多路同时显示：5 台 720p30 解码，Chrome 硬解无压力。
+- 目标延迟：< 100 ms；实测 MJPEG 端到端 ~15–30 ms（JPEG 编码 5–8 ms @960×720）。
+- 服务端预览投递：`broadcastThread` 每 5 ms 按会话游标取段，**禁止**"每个 tick 只取最新一段"。实测 100 ms 轮询会把 60 fps 流抽成 10 fps，且被抽掉的 P 帧让后续帧全部失去参考 → 动态鬼影。
 
-### 6.3 MJPEG 回退
+### 6.3 带宽
 
-server 用 ffmpeg/libavcodec 解 H.264 → JPEG（仅对请求 `/stream.mjpg` 的客户端、仅该相机），单线程 720p30 解码 < 5 ms。这是兜底，不是主路径。
+| 模式 | 960×720 | 5 台相机 |
+|---|---|---|
+| MJPEG q80 @30 fps | ~45–55 KB/帧 ≈ 11–13 Mbit/s | 55–65 Mbit/s（千兆网 ok，无线吃紧） |
+| H.264 @30 fps 4–8 Mbit/s | 4–8 Mbit/s | 20–40 Mbit/s |
+
+需要低带宽/多机时把该相机 `config.encoding` 改成 `h264` 即可（热生效，管线重建）。
 
 ## 7. WebSocket 协议
 
@@ -184,16 +193,18 @@ server 用 ffmpeg/libavcodec 解 H.264 → JPEG（仅对请求 `/stream.mjpg` �
 
 ## 9.1 实现状态（v1）
 
-- 已实现：`ConfigStore`（YAML/JSON 读取、校验、原子写、`.bak`、`history/` 保留 20）、`ZenohBridge`（router 会话、state/pose/discovery 订阅缓存、`pv/server/config/desired` queryable、`pv/ctrl/*` 转发、预览桥按 WS 订阅懒挂载）、`HttpApi`（上表全部端点 + `/ws` 文本帧；二进制预览帧格式见 §6.1）、`ProcessSupervisor`（Windows Job Object / Linux PDEATHSIG，退避重启）。
-- v2 预留：MJPEG 回退、`refine_extrinsics`、WS 鉴权。
+- 已实现：`ConfigStore`（YAML/JSON 读取、校验、原子写、`.bak`、`history/` 保留 20）、`ZenohBridge`（router 会话、state/pose/discovery 订阅缓存、`pv/server/config/desired` queryable、`pv/ctrl/*` 转发、预览桥按 WS 订阅懒挂载 + 按 seq 游标顺序转发）、`HttpApi`（上表全部端点 + `/ws` 文本帧；二进制预览帧格式见 §6.1）、`ProcessSupervisor`（Windows Job Object / Linux PDEATHSIG，退避重启）。
+- v2 预留：`refine_extrinsics`、WS 鉴权、fMP4 回退。
 - 配置文件既可是 YAML 也可是 JSON（JSON 是 YAML 子集），统一经 `libs/platform/yaml_json.h` 转 JSON；core 反拉期望状态与读本地文件走同一条解析。
-- 冒烟：server 启动 core → core 反拉配置打开真机 → 120 fps；`PUT /config` 增补 preview 管线 → core 热挂载 h264_qsv 编码器。
+- 冒烟：server 启动 core → core 反拉配置打开真机 → 120 fps；`PUT /config` 增补 preview 管线 → core 热挂载编码器（mjpeg 5–8 ms/帧，h264_qsv ~5–6 ms/帧）。
+- 静态资源用 `Cache-Control: no-cache` 挂载：否则升级后浏览器会继续跑旧 `app.js`，旧二进制布局直接解析失败（页面黑屏且无报错）。
+- `jsonToYaml` 必须给空对象/空数组显式 `YAML::NodeType`：默认构造的 Node 是 Null，会把 `cameras: []` 写成 `cameras: ~`，下次启动校验失败进只读模式（页面就不能加相机了）。
 
 ## 10. 前端（参考 PhotonVision）
 
 **v1 已实现（`web/`，纯静态、无构建步骤）**：`index.html` + `style.css` + `app.js`（ES module）。server 以 `--web-root` 指定目录（默认 `<cwd>/web`）挂到 `/`。页面：
 
-1. **相机**：设备卡片（已发现 / 已配置、Online/Streaming 徽章）、每相机一张 canvas 跑 **WebCodecs** 预览（`avc1` + avcC 描述，长度前缀 NAL；只有含 IDR 的段作 key 帧）、管线表（fps / 延迟 / 后端）、重置相机、重新枚举。
+1. **相机**：设备卡片（已发现 / 已配置、Online/Streaming 徽章）、每相机一张 canvas 预览（默认 MJPEG，`createImageBitmap`；`encoding: h264` 时走 WebCodecs：`avc1` + avcC 描述，长度前缀 NAL，只有含 IDR 的段作 key 帧）、管线表（fps / 延迟 / 后端）、重置相机、重新枚举。DOM 只在相机/管线结构变化时重建，轮询只改文本——每个 tick 重写 `innerHTML` 会把 canvas 换掉，画面会闪。
 2. **标定**：ChArUco 参数 → `POST /calibration/intrinsics`（自动把 `calibration` 管线写进配置并下发）→ `GET /calibration/status` 轮询样本数 / 分箱 / camera_info；预览走同一 canvas，叠加层由 core 画进流里。
 3. **定位**：位姿 / 标准差 / 计数、重置 / 重定位、俯视 canvas（场地图 tag + 轨迹 + 协方差椭圆）。
 4. **配置**：YAML 编辑器（`GET /config.yaml`），保存时按 `text/yaml` PUT（server 同时接受 JSON），`If-Match` 用当前 revision；历史按钮提示从 `config/history/<rev>.yaml` 回滚。
@@ -202,8 +213,9 @@ WS：文本帧 `state` / `pose`，二进制帧预览（格式见 §6.1）。serv
 
 前端不感知 Zenoh，全部 HTTP/WS。细节待后端 API 稳定后再定。
 
-### 10.1 已知坑（预览解码）
+### 10.1 已知坑（预览）
 
+- 服务端 **不能**"每个 tick 只转发最新一段"：100 ms 轮询会把 30/60 fps 的流抽成 ≤10 fps，被抽掉的 P 帧会让后续所有帧失去参考，画面动态拖影到下一个 IDR。必须按 seq 逐段转发，落后时跳到**最近**的 IDR 重新对齐。
 - `PvHeader.flags` 里 `kFlagKeyframe = 0x04`（bit 2）；bit 0 是小端标记，每帧都有。按 bit 0 判关键帧会把所有帧当 key，WebCodecs 直接拒绝（"marked as key but wasn't a key frame"）。
 - `h264_qsv` 的关键帧请求默认可能产出 **非 IDR** 切片（nal type 1），解码器永远等不到 key 帧。`libs/video` 对 QSV/MF/NVENC 显式设置 `forced_idr=1` + `idr_interval=1`；server 预览桥再按实际 NAL（type 5）重算 keyframe 位。
 - WebCodecs 的 `description` 必须是 **avcC**（AVCDecoderConfigurationRecord），不是 Annex-B；chunk 数据用 4 字节长度前缀（`lengthSizeMinusOne=3`）。
